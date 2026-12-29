@@ -1,0 +1,428 @@
+/// Bounded, comment- and string-aware Rust and Go symbol-graph extractors.
+namespace sightline.parser
+
+/// Hard denial-of-service bounds enforced during Rust and Go lexing and extraction.
+pub const SYS_MAX_TOKENS: u64 = 250000
+pub const SYS_MAX_DEPTH: u64 = 256
+pub const SYS_MAX_GEN_SCAN: u64 = 128
+
+@derive(Copy, Eq, Show)
+priv enum SysTokKind { Ident, Str, Punct, Num, Doc }
+@derive(Copy, Eq, Show)
+priv struct SysTok { kind: SysTokKind, start: u64, end: u64, line: u64 }
+priv struct SysStep { next: u64, newlines: u64 }
+priv struct SysState {
+    lang: sightline.model.Language, path: str, source: str, tokens: Vec<SysTok>,
+    ns: str, pending_vis: sightline.model.Visibility, has_vis: bool, is_test: bool,
+    doc_lines: Vec<str>, symbols: Vec<sightline.model.SymbolNode>,
+    imports: Vec<sightline.model.ImportEdge>, calls: Vec<sightline.model.CallEdge>, used_ids: Vec<str>,
+}
+
+/// Parses a Rust source file into a canonical, validated `FileIndex`.
+///
+/// Handles comments, doc comments, strings, raw strings, and lifetimes; malformed
+/// `use` groups fail safe and advance monotonically.
+pub fn parse_rust(path: str, source: str) -> sightline.model.FileIndex fails { sightline.model.GraphError } { sys_parse(.Rust, path, source)? }
+/// Parses a Go source file into a canonical, validated `FileIndex`.
+///
+/// Exported identifiers (leading ASCII uppercase) map to `Public`; package-scoped
+/// identifiers map to `Internal`. Functions matching `Test*` classify as `Test`.
+pub fn parse_go(path: str, source: str) -> sightline.model.FileIndex fails { sightline.model.GraphError } { sys_parse(.Go, path, source)? }
+
+priv fn sys_parse(lang: sightline.model.Language, path: str, source: str) -> sightline.model.FileIndex fails { sightline.model.GraphError } {
+    if source.len() > sightline.model.MAX_FILE_BYTES { fail .FileTooLarge }
+    let is_rs = lang == .Rust
+    let st = SysState {
+        lang: lang, path: path.clone(), source: source.clone(), tokens: sys_lex(source, is_rs)?,
+        ns: "", pending_vis: .Private, has_vis: false, is_test: false, doc_lines: [],
+        symbols: [], imports: [], calls: [], used_ids: [],
+    }
+    if is_rs { sys_rs_stream(mut st, 0, st.tokens.len(), false, "")? } else { sys_go_stream(mut st, 0, st.tokens.len())? }
+    sys_resolve_calls(mut st)
+    sightline.model.FileIndex.new(path, lang, fnv1a_hex(source), source.len(), count_lines(source), st.symbols, st.imports, st.calls)?
+}
+
+priv fn sys_lex(s: str, is_rs: bool) -> Vec<SysTok> fails { sightline.model.GraphError } {
+    let toks: Vec<SysTok> = []; let i: u64 = 0; let line: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x0a { line += 1; i += 1; continue }
+        if b == 0x20 || b == 0x09 || b == 0x0d { i += 1; continue }
+        let step = sys_lex_next(s, i, line, is_rs, mut toks)?
+        i = if step.next <= i { i + 1 } else { step.next }; line += step.newlines
+    }
+    toks
+}
+
+priv fn sys_lex_line_cmt(s: str, i: u64, line: u64, is_rs: bool, mut toks: Vec<SysTok>) -> SysStep fails { sightline.model.GraphError } {
+    let e = i + 2; while e < s.len() && s.byte(e) != 0x0a { e += 1 }
+    let is_rs_doc = i + 2 < s.len() && s.byte(i + 2) == 0x2f && !(i + 3 < s.len() && s.byte(i + 3) == 0x2f)
+    if !is_rs { sys_push_tok(mut toks, .Doc, i + 2, e, line)? }
+    else if is_rs_doc { sys_push_tok(mut toks, .Doc, i + 3, e, line)? }
+    SysStep { next: e, newlines: 0 }
+}
+
+priv fn sys_lex_next(s: str, i: u64, line: u64, is_rs: bool, mut toks: Vec<SysTok>) -> SysStep fails { sightline.model.GraphError } {
+    let b = s.byte(i); let nb: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    if b == 0x2f && nb == 0x2f { return sys_lex_line_cmt(s, i, line, is_rs, mut toks)? }
+    if b == 0x2f && nb == 0x2a { return sys_skip_block(s, i, is_rs)? }
+    if b == 0x22 { let st = sys_skip_str(s, i, 0x22, true); sys_push_tok(mut toks, .Str, i, st.next, line)?; return st }
+    if !is_rs && b == 0x60 { let st = sys_skip_str(s, i, 0x60, false); sys_push_tok(mut toks, .Str, i, st.next, line)?; return st }
+    if is_rs && (b == 0x72 || b == 0x62) { let r = sys_try_raw(s, i)?; if r.next > i { sys_push_tok(mut toks, .Str, i, r.next, line)?; return r } }
+    if b == 0x27 { let ch = sys_skip_char(s, i, is_rs); if ch.next > i + 1 { sys_push_tok(mut toks, .Str, i, ch.next, line)?; return ch } }
+    if is_ident_start(b) { let e = scan_word(s, i, false); sys_push_tok(mut toks, .Ident, i, e, line)?; return SysStep { next: e, newlines: 0 } }
+    if is_digit(b) { let e = scan_word(s, i, true); sys_push_tok(mut toks, .Num, i, e, line)?; return SysStep { next: e, newlines: 0 } }
+    sys_push_tok(mut toks, .Punct, i, i + 1, line)?; SysStep { next: i + 1, newlines: 0 }
+}
+
+priv fn sys_push_tok(mut toks: Vec<SysTok>, kind: SysTokKind, start: u64, end: u64, line: u64) fails { sightline.model.GraphError } {
+    if toks.len() >= SYS_MAX_TOKENS { fail .FileTooLarge }
+    toks.push(SysTok { kind: kind, start: start, end: end, line: line })
+}
+priv fn sys_skip_block(s: str, start: u64, nested: bool) -> SysStep fails { sightline.model.GraphError } {
+    let i = start + 2; let d: u64 = 1; let nl: u64 = 0
+    while i < s.len() && d > 0 {
+        let b = s.byte(i); let nb: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        if b == 0x0a { nl += 1; i += 1 }
+        else if nested && b == 0x2f && nb == 0x2a { d += 1; if d > SYS_MAX_DEPTH { fail .FileTooLarge }; i += 2 }
+        else if b == 0x2a && nb == 0x2f { d -= 1; i += 2 } else { i += 1 }
+    }
+    SysStep { next: i, newlines: nl }
+}
+priv fn sys_skip_str(s: str, start: u64, delim: u8, esc: bool) -> SysStep {
+    let i = start + 1; let nl: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if esc && b == 0x5c { if i + 1 < s.len() && s.byte(i + 1) == 0x0a { nl += 1 }; i += if i + 1 < s.len() { 2 } else { 1 } }
+        else if b == 0x0a { nl += 1; i += 1 } else if b == delim { return SysStep { next: i + 1, newlines: nl } } else { i += 1 }
+    }
+    SysStep { next: i, newlines: nl }
+}
+priv fn sys_try_raw(s: str, start: u64) -> SysStep fails { sightline.model.GraphError } {
+    let i = start; if s.byte(i) == 0x62 { i += 1 }
+    if i >= s.len() || s.byte(i) != 0x72 { return SysStep { next: start, newlines: 0 } }
+    i += 1; let h: u64 = 0; while i < s.len() && s.byte(i) == 0x23 { h += 1; if h > SYS_MAX_DEPTH { fail .FileTooLarge }; i += 1 }
+    if i >= s.len() || s.byte(i) != 0x22 { return SysStep { next: start, newlines: 0 } }
+    i += 1; let nl: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i); if b == 0x0a { nl += 1; i += 1; continue }
+        if b == 0x22 { let m: u64 = 0; while m < h && i + 1 + m < s.len() && s.byte(i + 1 + m) == 0x23 { m += 1 }; if m == h { return SysStep { next: i + 1 + h, newlines: nl } } }
+        i += 1
+    }
+    SysStep { next: i, newlines: nl }
+}
+priv fn sys_skip_char(s: str, start: u64, allow_lt: bool) -> SysStep {
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x5c && i + 1 < s.len() { i += 2 }
+        else if b == 0x0a { return SysStep { next: if allow_lt { start + 1 } else { i }, newlines: 0 } }
+        else if b == 0x27 { return SysStep { next: i + 1, newlines: 0 } }
+        else if i - start > 12 { return SysStep { next: start + 1, newlines: 0 } } else { i += 1 }
+    }
+    SysStep { next: if allow_lt { start + 1 } else { i }, newlines: 0 }
+}
+
+priv fn sys_tt(st: SysState, idx: u64) -> str { let t = st.tokens[idx]; st.source[t.start..t.end].clone() }
+priv fn sys_is(st: SysState, idx: u64, end: u64, kind: SysTokKind, text: str) -> bool { idx < end && st.tokens[idx].kind == kind && st.source[st.tokens[idx].start..st.tokens[idx].end] == text }
+priv fn sys_c2(st: SysState, i: u64, end: u64) -> bool { sys_is(st, i, end, .Punct, ":") && sys_is(st, i + 1, end, .Punct, ":") }
+priv fn sys_hdr(st: SysState, lo: u64, hi: u64, max_bytes: u64) -> str { if lo >= hi || lo >= st.tokens.len() { return "" }; sanitise_text(st.source[st.tokens[lo].start..st.tokens[hi - 1].end], max_bytes, false) }
+priv fn sys_match(st: SysState, open_i: u64, end: u64, op: str, cl: str) -> u64 fails { sightline.model.GraphError } {
+    let d: u64 = 0; let i = open_i; let is_g = op == "<"; let line = st.tokens[open_i].line
+    let lim = if is_g && end - open_i > SYS_MAX_GEN_SCAN { open_i + SYS_MAX_GEN_SCAN } else { end }
+    while i < lim {
+        if is_g && (st.tokens[i].line != line || sys_is(st, i, end, .Punct, ";") || sys_is(st, i, end, .Punct, "{") || sys_is(st, i, end, .Punct, "}")) { return end }
+        if sys_is(st, i, end, .Punct, op) { d += 1; if d > SYS_MAX_DEPTH { fail .FileTooLarge } }
+        else if sys_is(st, i, end, .Punct, cl) { d -= 1; if d == 0 { return i } }
+        i += 1
+    }
+    end
+}
+priv fn sys_skip_bal(st: SysState, i: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    if sys_is(st, i, end, .Punct, "{") { let c = sys_match(st, i, end, "{", "}")?; return if c < end { c + 1 } else { end } }
+    if sys_is(st, i, end, .Punct, "(") { let c = sys_match(st, i, end, "(", ")")?; return if c < end { c + 1 } else { end } }
+    if sys_is(st, i, end, .Punct, "[") { let c = sys_match(st, i, end, "[", "]")?; return if c < end { c + 1 } else { end } }
+    i
+}
+priv fn sys_scan_delim(st: SysState, start: u64, end: u64, semi: bool) -> u64 fails { sightline.model.GraphError } {
+    let i = start
+    while i < end && !sys_is(st, i, end, .Punct, "{") && !(semi && sys_is(st, i, end, .Punct, ";")) {
+        let j = sys_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 }
+    }
+    i
+}
+priv fn sys_chain(st: SysState, start: u64, end: u64, is_rs: bool) -> u64 {
+    if start >= end || st.tokens[start].kind != .Ident { return start }
+    let i = start + 1
+    while i < end {
+        if is_rs && sys_c2(st, i, end) && i + 2 < end && st.tokens[i + 2].kind == .Ident { i += 3; continue }
+        if sys_is(st, i, end, .Punct, ".") && i + 1 < end && st.tokens[i + 1].kind == .Ident { i += 2; continue }
+        break
+    }
+    i
+}
+priv fn sys_rst(mut st: SysState) { st.has_vis = false; st.pending_vis = .Private; st.is_test = false; st.doc_lines = [] }
+priv fn sys_take_vis(mut st: SysState) -> sightline.model.Visibility {
+    let v = if st.has_vis { st.pending_vis } else { .Private }; st.has_vis = false; st.pending_vis = .Private; v
+}
+priv fn sys_push_sym(
+    mut st: SysState, name: str, qp: str, kind: sightline.model.SymbolKind, vis: sightline.model.Visibility,
+    sl: u64, el: u64, sig: str, fields: Vec<str>, bs: u64, be: u64,
+) -> sightline.model.SymbolId fails { sightline.model.GraphError } {
+    if st.symbols.len() >= sightline.model.MAX_SYMBOLS_PER_FILE { fail .TooManySymbols }
+    let clean = sanitise_text(name, sightline.model.MAX_NAME_BYTES, false); if clean.is_empty() { fail .EmptyValue }
+    let sep = if st.lang == .Rust { "::" } else { "." }; let base = if !qp.is_empty() { qp } else { st.ns }
+    let qn = sanitise_text(if kind == .Module || base.is_empty() { clean.clone() } else { "${base}${sep}${clean}" }, sightline.model.MAX_ID_BYTES, false)
+    let id = sightline.model.SymbolId.for_symbol(st.lang, st.path, clean, sl)?; let occ: u64 = 1
+    while st.used_ids.contains(id.value) { occ += 1; id = sightline.model.SymbolId.for_symbol(st.lang, st.path, "${clean}#${occ}", sl)? }
+    st.used_ids.push(id.value.clone())
+    let doc = if st.doc_lines.is_empty() { "" } else { let j = std.text.join(st.doc_lines, "\n"); st.doc_lines = []; sanitise_text(j, sightline.model.MAX_DOC_BYTES, true) }
+    st.is_test = false
+    let bh = if bs < be && be <= st.tokens.len() { fnv1a_hex(st.source[st.tokens[bs].start..st.tokens[be - 1].end]) } else { fnv1a_hex(sig) }
+    st.symbols.push(sightline.model.SymbolNode {
+        id: id.clone(), name: clean, qualified_name: qn, kind: kind, visibility: vis, language: st.lang,
+        path: st.path.clone(), start_line: sl, end_line: if el < sl { sl } else { el },
+        signature: sig.clone(), effects: sightline.model.EffectSet.empty(), fields: fields.clone(), doc: doc, body_hash: bh,
+    })
+    id
+}
+priv fn sys_push_imp(mut st: SysState, target: str, alias: str, line: u64, rel: bool) fails { sightline.model.GraphError } {
+    if st.imports.len() >= sightline.model.MAX_IMPORTS_PER_FILE { fail .TooManyImports }
+    let clean = sanitise_text(target, sightline.model.MAX_PATH_BYTES, false)
+    if !clean.is_empty() { st.imports.push(sightline.model.ImportEdge.new(st.path, clean, sanitise_text(alias, sightline.model.MAX_NAME_BYTES, false), line, rel)?) }
+}
+
+priv fn sys_rs_stream(mut st: SysState, start: u64, end: u64, in_impl: bool, prefix: str) fails { sightline.model.GraphError } {
+    let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if t.kind == .Doc { st.doc_lines.push(sanitise_text(st.source[t.start..t.end], sightline.model.MAX_DOC_BYTES, false)); i += 1; continue }
+        if sys_is(st, i, end, .Punct, "#") { let nx = sys_rs_attr(mut st, i, end)?; i = if nx <= i { i + 1 } else { nx }; continue }
+        if t.kind == .Ident { let nx = sys_rs_id(mut st, i, end, in_impl, prefix)?; i = if nx <= i { i + 1 } else { nx }; continue }
+        sys_rst(mut st); let j = sys_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 }
+    }
+}
+priv fn sys_rs_attr(mut st: SysState, start: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let i = start + 1; let inner = sys_is(st, i, end, .Punct, "!"); if inner { i += 1 }
+    if !sys_is(st, i, end, .Punct, "[") { return i }
+    let cl = sys_match(st, i, end, "[", "]")?
+    if !inner {
+        let k = i + 1
+        while k < cl && !sys_is(st, k, cl, .Punct, "(") {
+            if sys_is(st, k, cl, .Ident, "test") && (k == i + 1 || (k >= 2 && sys_c2(st, k - 2, cl))) { st.is_test = true }; k += 1
+        }
+    }
+    if cl < end { cl + 1 } else { end }
+}
+priv fn sys_rs_id(mut st: SysState, i: u64, end: u64, in_impl: bool, prefix: str) -> u64 fails { sightline.model.GraphError } {
+    match st.source[st.tokens[i].start..st.tokens[i].end].clone() {
+        "pub" => { if sys_is(st, i + 1, end, .Punct, "(") { st.pending_vis = .Internal; st.has_vis = true; let c = sys_match(st, i + 1, end, "(", ")")?; return if c < end { c + 1 } else { end } }; st.pending_vis = .Public; st.has_vis = true; i + 1 },
+        "async" | "unsafe" | "default" => i + 1,
+        "extern" => if i + 1 < end && st.tokens[i + 1].kind == .Str { i + 2 } else { i + 1 },
+        "const" => if sys_is(st, i + 1, end, .Ident, "fn") { i + 1 } else { sys_rs_simple(mut st, i, end, prefix, .Const)? },
+        "static" => sys_rs_simple(mut st, i, end, prefix, .Const)?, "type" => sys_rs_simple(mut st, i, end, prefix, .TypeAlias)?,
+        "use" => sys_rs_use(mut st, i, end)?, "mod" => sys_rs_decl(mut st, i, end, false, prefix, .Module)?,
+        "fn" => sys_rs_decl(mut st, i, end, in_impl, prefix, if st.is_test { .Test } else if in_impl { .Method } else { .Function })?,
+        "struct" => sys_rs_decl(mut st, i, end, false, prefix, .Struct)?, "enum" => sys_rs_decl(mut st, i, end, false, prefix, .Enum)?,
+        "trait" => sys_rs_decl(mut st, i, end, true, prefix, .Trait)?, "impl" => sys_rs_impl(mut st, i, end, prefix)?,
+        _ => { sys_rst(mut st); i + 1 },
+    }
+}
+priv fn sys_rs_join(p: str, seg: str) -> str { if p.is_empty() { seg.clone() } else if seg.is_empty() || seg == "self" { p.clone() } else { "${p}::${seg}" } }
+priv fn sys_rs_use(mut st: SysState, kw: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let line = st.tokens[kw].line; sys_rst(mut st); let nx = sys_rs_use_tree(mut st, "", kw + 1, end, line, 1)?
+    if nx <= kw { kw + 1 } else if sys_is(st, nx, end, .Punct, ";") { nx + 1 } else { nx }
+}
+priv fn sys_rs_use_stop(st: SysState, i: u64, end: u64) -> bool {
+    if i >= end || st.tokens[i].kind != .Ident { return false }
+    match st.source[st.tokens[i].start..st.tokens[i].end].clone() { "pub" | "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "use" | "type" | "const" | "static" => true, _ => false }
+}
+priv fn sys_rs_use_group(mut st: SysState, prefix: str, open_i: u64, end: u64, line: u64, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    if depth > SYS_MAX_DEPTH { fail .FileTooLarge }
+    let i = open_i + 1
+    while i < end {
+        let si = i
+        if st.tokens[i].kind == .Doc || sys_is(st, i, end, .Punct, ",") { i += 1; continue }
+        if sys_is(st, i, end, .Punct, "}") || sys_is(st, i, end, .Punct, ";") { return i + 1 }
+        if sys_rs_use_stop(st, i, end) { return i }
+        let nx = sys_rs_use_tree(mut st, prefix, i, end, line, depth + 1)?
+        if sys_is(st, nx, end, .Punct, ";") { return nx + 1 }
+        i = if nx <= si { si + 1 } else { nx }
+    }
+    end
+}
+priv fn sys_rs_use_tree(mut st: SysState, prefix: str, start: u64, end: u64, line: u64, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    if depth > SYS_MAX_DEPTH { fail .FileTooLarge }
+    if start >= end { return end }
+    let i = start
+    if sys_is(st, i, end, .Punct, ";") || sys_is(st, i, end, .Punct, "}") { return i }
+    if sys_is(st, i, end, .Punct, "{") { return sys_rs_use_group(mut st, prefix, i, end, line, depth + 1)? }
+    let ss = i; if sys_c2(st, i, end) { i += 2 }
+    if i < end && st.tokens[i].kind == .Ident {
+        i = sys_chain(st, i, end, true)
+        if sys_c2(st, i, end) {
+            let head = sys_rs_join(prefix, sys_hdr(st, ss, i, sightline.model.MAX_PATH_BYTES)); i += 2
+            if sys_is(st, i, end, .Punct, "{") { return sys_rs_use_group(mut st, head, i, end, line, depth + 1)? }
+            if sys_is(st, i, end, .Punct, "*") { i += 1 }
+        }
+    } else if sys_is(st, i, end, .Punct, "*") { i += 1 } else { return start + 1 }
+    let full = sys_rs_join(prefix, sys_hdr(st, ss, i, sightline.model.MAX_PATH_BYTES)); let alias = ""
+    if sys_is(st, i, end, .Ident, "as") && i + 1 < end && st.tokens[i + 1].kind == .Ident { alias = sys_tt(st, i + 1); i += 2 }
+    let rel = full.starts_with("self::") || full.starts_with("super::") || full == "self" || full == "super"
+    sys_push_imp(mut st, full, alias, line, rel)?; i
+}
+priv fn sys_rs_decl(mut st: SysState, kw: u64, end: u64, in_impl: bool, prefix: str, kind: sightline.model.SymbolKind) -> u64 fails { sightline.model.GraphError } {
+    if kw + 1 >= end || st.tokens[kw + 1].kind != .Ident { sys_rst(mut st); return kw + 1 }
+    let name = sys_tt(st, kw + 1); let vis = sys_take_vis(mut st)
+    let i = sys_scan_delim(st, kw + 2, end, true)?; let body = sys_is(st, i, end, .Punct, "{")
+    let cl = if body { sys_match(st, i, end, "{", "}")? } else { i }; let be = if body && cl < end { cl + 1 } else { i }
+    let el = if body && cl < end { st.tokens[cl].line } else if i > kw { st.tokens[i - 1].line } else { st.tokens[kw].line }
+    let fields = if body && (kind == .Struct || kind == .Enum) { sys_parse_fields(st, i, cl, kind == .Enum, false)? } else { [] }
+    let sig = if kind == .Module { "mod ${name}" } else { sys_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES) }
+    let id = sys_push_sym(mut st, name, prefix, kind, vis, st.tokens[kw].line, el, sig, fields, i, be)?
+    if body && (kind == .Function || kind == .Method || kind == .Test) { sys_scan_calls(mut st, id, i + 1, cl, true)?; return be }
+    if body && (kind == .Trait || kind == .Module) { sys_rs_stream(mut st, i + 1, cl, in_impl, sys_rs_join(prefix, name))?; return be }
+    if body { be } else if sys_is(st, i, end, .Punct, ";") { i + 1 } else { i }
+}
+priv fn sys_rs_impl(mut st: SysState, kw: u64, end: u64, prefix: str) -> u64 fails { sightline.model.GraphError } {
+    let vis = sys_take_vis(mut st); let i = sys_scan_delim(st, kw + 1, end, false)?
+    let body = sys_is(st, i, end, .Punct, "{"); let cl = if body { sys_match(st, i, end, "{", "}")? } else { i }
+    let be = if body && cl < end { cl + 1 } else { i }; let name = sys_hdr(st, kw + 1, i, sightline.model.MAX_NAME_BYTES)
+    if !name.is_empty() { let _ = sys_push_sym(mut st, name, prefix, .Impl, vis, st.tokens[kw].line, if body && cl < end { st.tokens[cl].line } else { st.tokens[kw].line }, sys_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), [], i, be)? }
+    if body { sys_rs_stream(mut st, i + 1, cl, true, prefix)?; return be }
+    i
+}
+priv fn sys_rs_simple(mut st: SysState, kw: u64, end: u64, prefix: str, kind: sightline.model.SymbolKind) -> u64 fails { sightline.model.GraphError } {
+    let ni = if sys_is(st, kw + 1, end, .Ident, "mut") { kw + 2 } else { kw + 1 }
+    if ni >= end || st.tokens[ni].kind != .Ident { sys_rst(mut st); return kw + 1 }
+    let i = ni + 1; while i < end && !sys_is(st, i, end, .Punct, ";") { let j = sys_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 } }
+    let _ = sys_push_sym(mut st, sys_tt(st, ni), prefix, kind, sys_take_vis(mut st), st.tokens[kw].line, st.tokens[kw].line, sys_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), [], kw, i)?
+    if sys_is(st, i, end, .Punct, ";") { i + 1 } else { i }
+}
+
+priv fn sys_go_vis(name: str) -> sightline.model.Visibility { if !name.is_empty() && name.byte(0) >= 0x41 && name.byte(0) <= 0x5a { .Public } else { .Internal } }
+priv fn sys_go_stream(mut st: SysState, start: u64, end: u64) fails { sightline.model.GraphError } {
+    let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if t.kind == .Doc { st.doc_lines.push(sanitise_text(st.source[t.start..t.end], sightline.model.MAX_DOC_BYTES, false)); i += 1; continue }
+        if t.kind == .Ident {
+            let nx = match st.source[t.start..t.end].clone() {
+                "package" => if i + 1 < end && st.tokens[i + 1].kind == .Ident { let n = sys_tt(st, i + 1); st.ns = n.clone(); let _ = sys_push_sym(mut st, n, "", .Module, .Public, t.line, t.line, "package ${n}", [], i, i + 2)?; i + 2 } else { st.doc_lines = []; i + 1 },
+                "import" => sys_go_grp(mut st, i + 1, end, 0)?, "func" => sys_go_func(mut st, i, end)?,
+                "type" => sys_go_grp(mut st, i + 1, end, 1)?, "const" => sys_go_grp(mut st, i + 1, end, 2)?,
+                _ => { st.doc_lines = []; i + 1 },
+            }
+            i = if nx <= i { i + 1 } else { nx }; continue
+        }
+        st.doc_lines = []; let j = sys_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 }
+    }
+}
+priv fn sys_go_grp(mut st: SysState, start: u64, end: u64, mode: u8) -> u64 fails { sightline.model.GraphError } {
+    if mode == 0 || sys_is(st, start, end, .Punct, "(") { st.doc_lines = [] }
+    if sys_is(st, start, end, .Punct, "(") {
+        let cl = sys_match(st, start, end, "(", ")")?; let k = start + 1
+        while k < cl { if st.tokens[k].kind == .Doc || sys_is(st, k, cl, .Punct, ";") { k += 1; continue }; let nx = sys_go_item(mut st, k, cl, mode)?; k = if nx <= k { k + 1 } else { nx } }
+        return if cl < end { cl + 1 } else { end }
+    }
+    sys_go_item(mut st, start, end, mode)?
+}
+priv fn sys_go_imp_item(mut st: SysState, start: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let i = start; let alias = ""
+    if i < end && (st.tokens[i].kind == .Ident || sys_is(st, i, end, .Punct, ".")) { alias = sys_tt(st, i); i += 1 }
+    if i >= end || st.tokens[i].kind != .Str { return start + 1 }
+    let raw = sys_tt(st, i); let tgt = if raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "" }
+    sys_push_imp(mut st, tgt, alias, st.tokens[i].line, tgt.starts_with("."))?; i + 1
+}
+priv fn sys_go_item(mut st: SysState, start: u64, end: u64, mode: u8) -> u64 fails { sightline.model.GraphError } {
+    if mode == 0 { return sys_go_imp_item(mut st, start, end)? }
+    if start >= end || st.tokens[start].kind != .Ident { st.doc_lines = []; return start + 1 }
+    let name = sys_tt(st, start); let line = st.tokens[start].line; let i = start + 1
+    if mode == 2 {
+        while i < end && st.tokens[i].line == line && !sys_is(st, i, end, .Punct, ";") { i += 1 }
+        if name != "_" { let _ = sys_push_sym(mut st, name, "", .Const, sys_go_vis(name), line, line, sys_hdr(st, start, i, sightline.model.MAX_SIG_BYTES), [], start, i)? }
+        return i
+    }
+    if sys_is(st, i, end, .Punct, "[") { i = sys_skip_bal(st, i, end)? }
+    let is_s = sys_is(st, i, end, .Ident, "struct"); let is_i = sys_is(st, i, end, .Ident, "interface")
+    let kind: sightline.model.SymbolKind = if is_s { .Struct } else if is_i { .Interface } else { .TypeAlias }
+    if (is_s || is_i) && sys_is(st, i + 1, end, .Punct, "{") {
+        let op = i + 1; let cl = sys_match(st, op, end, "{", "}")?; let be = if cl < end { cl + 1 } else { end }
+        let _ = sys_push_sym(mut st, name, "", kind, sys_go_vis(name), line, if cl < end { st.tokens[cl].line } else { line }, sys_hdr(st, start, op, sightline.model.MAX_SIG_BYTES), sys_parse_fields(st, op, cl, false, true)?, op, be)?
+        return be
+    }
+    while i < end && st.tokens[i].line == line && !sys_is(st, i, end, .Punct, ";") { i += 1 }
+    let _ = sys_push_sym(mut st, name, "", kind, sys_go_vis(name), line, line, sys_hdr(st, start, i, sightline.model.MAX_SIG_BYTES), [], start, i)?; i
+}
+priv fn sys_go_recv(st: SysState, open_i: u64, end: u64) -> (str, u64) fails { sightline.model.GraphError } {
+    if !sys_is(st, open_i, end, .Punct, "(") { return ("", open_i) }
+    let rc = sys_match(st, open_i, end, "(", ")")?; let recv = ""
+    for k in (open_i + 1)..rc { if sys_is(st, k, rc, .Punct, "[") { break }; if st.tokens[k].kind == .Ident { recv = sys_tt(st, k) } }
+    (recv, if rc < end { rc + 1 } else { end })
+}
+priv fn sys_go_func(mut st: SysState, kw: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let (recv, i) = sys_go_recv(st, kw + 1, end)?
+    if i >= end || st.tokens[i].kind != .Ident { st.doc_lines = []; return if i <= kw { kw + 1 } else { i } }
+    let name = sys_tt(st, i); let line = st.tokens[kw].line; i += 1
+    let kind: sightline.model.SymbolKind = if !recv.is_empty() { .Method } else if name.starts_with("Test") { .Test } else { .Function }
+    let hl = line
+    while i < end && !sys_is(st, i, end, .Punct, "{") && !sys_is(st, i, end, .Punct, ";") && st.tokens[i].line <= hl {
+        let j = sys_skip_bal(st, i, end)?; if j > i { i = j; hl = st.tokens[i - 1].line; continue }; hl = st.tokens[i].line; i += 1
+    }
+    let body = sys_is(st, i, end, .Punct, "{"); let cl = if body { sys_match(st, i, end, "{", "}")? } else { i }
+    let be = if body && cl < end { cl + 1 } else { i }; let qp = if !recv.is_empty() && !st.ns.is_empty() { "${st.ns}.${recv}" } else { recv }
+    let id = sys_push_sym(mut st, name, qp, kind, sys_go_vis(name), line, if body && cl < end { st.tokens[cl].line } else { line }, sys_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), [], i, be)?
+    if body { sys_scan_calls(mut st, id, i + 1, cl, false)?; return be }; i
+}
+priv fn sys_one_field(st: SysState, start: u64, cl: u64, is_enum: bool, is_go: bool, mut out: Vec<str>) -> u64 fails { sightline.model.GraphError } {
+    let i = start; let line = st.tokens[start].line
+    if is_enum && st.tokens[i].kind == .Ident { out.push(sanitise_text(sys_tt(st, i), sightline.model.MAX_SIG_BYTES, false)); i += 1 }
+    while i < cl && !sys_is(st, i, cl, .Punct, ",") && !sys_is(st, i, cl, .Punct, ";") && (!is_go || st.tokens[i].line == line) {
+        let j = sys_skip_bal(st, i, cl)?; if j > i { i = j; if is_enum { break }; continue }; i += 1
+    }
+    if !is_enum { let txt = sys_hdr(st, start, i, sightline.model.MAX_SIG_BYTES); if !txt.is_empty() { out.push(txt) } }
+    if i <= start { start + 1 } else { i }
+}
+priv fn sys_parse_fields(st: SysState, open_i: u64, cl: u64, is_enum: bool, is_go: bool) -> Vec<str> fails { sightline.model.GraphError } {
+    let out: Vec<str> = []; let i = open_i + 1
+    while i < cl && out.len() < sightline.model.MAX_FIELDS_PER_SYMBOL {
+        if st.tokens[i].kind == .Doc || sys_is(st, i, cl, .Punct, ",") || sys_is(st, i, cl, .Punct, ";") { i += 1; continue }
+        i = sys_one_field(st, i, cl, is_enum, is_go, mut out)?
+    }
+    out
+}
+priv fn sys_is_kw(name: str, is_rs: bool) -> bool {
+    if is_rs { return match name { "if" | "else" | "match" | "for" | "while" | "loop" | "return" | "break" | "continue" | "let" | "fn" | "struct" | "enum" | "trait" | "impl" | "type" | "const" | "static" | "mod" | "use" | "pub" | "unsafe" | "async" | "await" | "move" | "ref" | "mut" | "where" | "as" | "in" | "true" | "false" | "Self" | "self" | "super" | "crate" | "extern" | "dyn" => true, _ => false } }
+    match name { "if" | "else" | "for" | "switch" | "select" | "return" | "break" | "continue" | "go" | "defer" | "range" | "func" | "type" | "struct" | "interface" | "map" | "chan" | "var" | "const" | "package" | "import" | "case" | "default" | "fallthrough" | "goto" | "true" | "false" | "nil" | "iota" => true, _ => false }
+}
+priv fn sys_call_lparen(st: SysState, ce: u64, end: u64, is_rs: bool) -> u64 fails { sightline.model.GraphError } {
+    let a = ce
+    if is_rs && sys_c2(st, a, end) && sys_is(st, a + 2, end, .Punct, "<") { let gt = sys_match(st, a + 2, end, "<", ">")?; if gt < end && sys_is(st, gt + 1, end, .Punct, "(") { a = gt + 1 } }
+    if is_rs && sys_is(st, a, end, .Punct, "!") && sys_is(st, a + 1, end, .Punct, "(") { a += 1 }
+    if sys_is(st, a, end, .Punct, "(") { a } else { end }
+}
+priv fn sys_scan_calls(mut st: SysState, caller: sightline.model.SymbolId, start: u64, end: u64, is_rs: bool) fails { sightline.model.GraphError } {
+    let i = start
+    while i < end {
+        let t = st.tokens[i]
+        let is_mem = i > start && (sys_is(st, i - 1, end, .Punct, ".") || (is_rs && i >= start + 2 && sys_c2(st, i - 2, end)))
+        if t.kind != .Ident || is_mem { i += 1; continue }
+        let ce = sys_chain(st, i, end, is_rs); let lp = sys_call_lparen(st, ce, end, is_rs)?
+        if lp < end {
+            let callee = sys_hdr(st, i, ce, sightline.model.MAX_ID_BYTES)
+            if !callee.is_empty() && !sys_is_kw(callee, is_rs) {
+                if st.calls.len() >= sightline.model.MAX_CALLS_PER_FILE { fail .TooManyCalls }
+                st.calls.push(sightline.model.CallEdge.new(caller, callee, .None, t.line, false)?)
+            }
+            i = lp + 1; continue
+        }
+        i = if ce > i { ce } else { i + 1 }
+    }
+}
+priv fn sys_resolve_calls(mut st: SysState) {
+    for i in 0..st.calls.len() {
+        let name = st.calls[i].callee_name; let matched: Option<sightline.model.SymbolId> = .None; let cnt: u64 = 0
+        for j in 0..st.symbols.len() { let sym = st.symbols[j]; if sym.name == name || sym.qualified_name == name { matched = .Some(sym.id.clone()); cnt += 1 } }
+        if cnt == 1 { let o = st.calls[i]; st.calls[i] = sightline.model.CallEdge { caller: o.caller.clone(), callee_name: o.callee_name.clone(), callee_id: matched, line: o.line, is_dynamic: o.is_dynamic } }
+    }
+}

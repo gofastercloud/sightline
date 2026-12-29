@@ -1,0 +1,271 @@
+/// Deterministic unit tests for Rust and Go symbol-graph extractors in `sightline.parser`.
+namespace sightline.parser
+
+fn sys_test_find(fi: sightline.model.FileIndex, name: str) -> Option<view sightline.model.SymbolNode> {
+    for i in 0..fi.symbols.len() {
+        if fi.symbols[i].name == name { return fi.symbols.get_view(i) }
+    }
+    .None
+}
+
+fn sys_test_has_call(fi: sightline.model.FileIndex, caller_name: str, callee_name: str) -> bool {
+    for i in 0..fi.calls.len() {
+        let c = fi.calls[i]
+        if c.callee_name == callee_name && c.caller.value.contains(":${caller_name}:") { return true }
+    }
+    false
+}
+
+fn sys_test_has_import(fi: sightline.model.FileIndex, target: str, alias: str) -> bool {
+    for i in 0..fi.imports.len() {
+        let imp = fi.imports[i]
+        if imp.target == target && imp.alias == alias { return true }
+    }
+    false
+}
+
+test "rust extracts visibility docs symbols impl methods tests imports and calls" {
+    let src: Vec<str> = [
+        "/// Module documentation.",
+        "use std::collections::HashMap;",
+        "use crate::core::{alpha, beta::gamma as g, self};",
+        "use super::shared::*;",
+        "// fn phantom_line() {}",
+        "/* outer /* fn phantom_nested() {} */ end */",
+        "const MSG: &str = \"fn phantom_str() {}\";",
+        "const RAW: &str = r#\"fn phantom_raw() {}\"#;",
+        "pub struct Engine<'a> {",
+        "    pub name: &'a str,",
+        "    retries: u64,",
+        "}",
+        "pub enum State { Idle, Active { step: u64 }, Done }",
+        "pub trait Runner { fn run(&self) -> u64; }",
+        "pub type Count = u64;",
+        "pub(crate) const MAX_JOBS: u64 = 16;",
+        "impl<'a> Runner for Engine<'a> {",
+        "    pub fn run(&self) -> u64 { helper(self.retries) }",
+        "}",
+        "/// Computes helper value.",
+        "fn helper(n: u64) -> u64 { parse::<u64>(n) }",
+        "pub async unsafe fn boot() -> u64 {",
+        "    if true { let _ = helper(1); }",
+        "    let _ = \"ignored_str_call()\";",
+        "    // ignored_cmt_call()",
+        "    std::mem::drop(1)",
+        "}",
+        "pub mod sub { pub fn inner() {} }",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    #[test]",
+        "    fn verifies_engine() { assert_eq!(helper(2), 2); }",
+        "    #[tokio::test]",
+        "    async fn verifies_async() { boot().await; }",
+        "}",
+    ]
+    let fi = parse_rust("src/engine.rs", std.text.join(src, "\n"))?
+    assert(fi.language == .Rust)
+    assert(sys_test_find(fi, "phantom_line").is_none())
+    assert(sys_test_find(fi, "phantom_nested").is_none())
+    assert(sys_test_find(fi, "phantom_str").is_none())
+    assert(sys_test_find(fi, "phantom_raw").is_none())
+
+    assert(sys_test_has_import(fi, "std::collections::HashMap", ""))
+    assert(sys_test_has_import(fi, "crate::core::alpha", ""))
+    assert(sys_test_has_import(fi, "crate::core::beta::gamma", "g"))
+    assert(sys_test_has_import(fi, "crate::core", ""))
+    assert(sys_test_has_import(fi, "super::shared::*", ""))
+
+    let .Some(eng) = sys_test_find(fi, "Engine") else { assert(false); return }
+    assert(eng.kind == .Struct)
+    assert(eng.visibility == .Public)
+    assert(eng.fields.len() == 2)
+
+    let .Some(st) = sys_test_find(fi, "State") else { assert(false); return }
+    assert(st.kind == .Enum)
+    assert(st.fields.len() == 3)
+
+    let .Some(tr) = sys_test_find(fi, "Runner") else { assert(false); return }
+    assert(tr.kind == .Trait)
+
+    let .Some(mj) = sys_test_find(fi, "MAX_JOBS") else { assert(false); return }
+    assert(mj.kind == .Const)
+    assert(mj.visibility == .Internal)
+
+    let .Some(h) = sys_test_find(fi, "helper") else { assert(false); return }
+    assert(h.visibility == .Private)
+    assert(h.doc == "Computes helper value.")
+
+    let .Some(boot) = sys_test_find(fi, "boot") else { assert(false); return }
+    assert(boot.visibility == .Public)
+
+    let .Some(inner) = sys_test_find(fi, "inner") else { assert(false); return }
+    assert(inner.qualified_name == "sub::inner")
+
+    let .Some(t1) = sys_test_find(fi, "verifies_engine") else { assert(false); return }
+    assert(t1.kind == .Test)
+    let .Some(t2) = sys_test_find(fi, "verifies_async") else { assert(false); return }
+    assert(t2.kind == .Test)
+
+    assert(sys_test_has_call(fi, "run", "helper"))
+    assert(sys_test_has_call(fi, "helper", "parse"))
+    assert(sys_test_has_call(fi, "boot", "helper"))
+    assert(sys_test_has_call(fi, "boot", "std::mem::drop"))
+    assert(!sys_test_has_call(fi, "boot", "if"))
+    assert(!sys_test_has_call(fi, "boot", "ignored_str_call"))
+    assert(!sys_test_has_call(fi, "boot", "ignored_cmt_call"))
+    assert(sys_test_has_call(fi, "verifies_engine", "assert_eq"))
+    assert(sys_test_has_call(fi, "verifies_engine", "helper"))
+
+    let resolved = false
+    for i in 0..fi.calls.len() {
+        if fi.calls[i].callee_name == "helper" && fi.calls[i].callee_id.is_some() { resolved = true }
+    }
+    assert(resolved)
+}
+
+test "rust malformed use group with unexpected semicolon never hangs and recovers" {
+    let src: Vec<str> = [
+        "use a::{b; c};",
+        "use x::{; y};",
+        "use p::{q r};",
+        "use m::{n, o::{s; t}};",
+        "use unclosed::{u, v",
+        "pub fn after_malformed() -> u64 { helper(1) }",
+        "fn helper(v: u64) -> u64 { v }",
+    ]
+    let fi = parse_rust("src/bad_use.rs", std.text.join(src, "\n"))?
+    assert(sys_test_has_import(fi, "a::b", ""))
+    assert(sys_test_has_import(fi, "p::q", ""))
+    assert(sys_test_has_import(fi, "p::r", ""))
+    assert(sys_test_has_import(fi, "m::n", ""))
+    assert(sys_test_has_import(fi, "m::o::s", ""))
+    assert(sys_test_find(fi, "after_malformed").is_some())
+    assert(sys_test_find(fi, "helper").is_some())
+    assert(sys_test_has_call(fi, "after_malformed", "helper"))
+}
+
+test "go extracts package imports structs interfaces methods tests visibility and calls" {
+    let src: Vec<str> = [
+        "package worker",
+        "import (",
+        "    \"fmt\"",
+        "    cfg \"./internal/cfg\"",
+        "    _ \"example.com/driver\"",
+        ")",
+        "// func phantomLine() {}",
+        "/* func phantomBlock() {} */",
+        "const raw = `func phantomRaw() {}`",
+        "const MaxItems = 32",
+        "const (",
+        "    DefaultRetries = 3",
+        "    _ = 9",
+        ")",
+        "// Service runs tasks.",
+        "type Service struct {",
+        "    Name string",
+        "    retries int",
+        "}",
+        "type Runner interface {",
+        "    Run(id string) error",
+        "}",
+        "type AliasID = string",
+        "// Run executes one job.",
+        "func (s *Service) Run(id string) error {",
+        "    if id == \"\" { return nil }",
+        "    // ignoredComment()",
+        "    _ = \"ignoredString()\"",
+        "    helper(id)",
+        "    return fmt.Errorf(\"%s\", s.Name)",
+        "}",
+        "func helper(id string) { _ = id }",
+        "func TestServiceRun(t *testing.T) {",
+        "    s := &Service{}",
+        "    s.Run(\"ok\")",
+        "    helper(\"ok\")",
+        "}",
+    ]
+    let fi = parse_go("pkg/worker/worker.go", std.text.join(src, "\n"))?
+    assert(fi.language == .Go)
+    assert(sys_test_find(fi, "phantomLine").is_none())
+    assert(sys_test_find(fi, "phantomBlock").is_none())
+    assert(sys_test_find(fi, "phantomRaw").is_none())
+
+    assert(fi.imports.len() == 3)
+    assert(sys_test_has_import(fi, "fmt", ""))
+    assert(sys_test_has_import(fi, "./internal/cfg", "cfg"))
+    assert(sys_test_has_import(fi, "example.com/driver", "_"))
+    let rel_found = false
+    for i in 0..fi.imports.len() {
+        if fi.imports[i].target == "./internal/cfg" && fi.imports[i].is_relative { rel_found = true }
+    }
+    assert(rel_found)
+
+    let .Some(pkg) = sys_test_find(fi, "worker") else { assert(false); return }
+    assert(pkg.kind == .Module)
+    assert(pkg.visibility == .Public)
+
+    let .Some(svc) = sys_test_find(fi, "Service") else { assert(false); return }
+    assert(svc.kind == .Struct)
+    assert(svc.visibility == .Public)
+    assert(svc.qualified_name == "worker.Service")
+    assert(svc.doc == "Service runs tasks.")
+    assert(svc.fields.len() == 2)
+
+    let .Some(ifc) = sys_test_find(fi, "Runner") else { assert(false); return }
+    assert(ifc.kind == .Interface)
+    assert(ifc.fields.len() == 1)
+
+    let .Some(al) = sys_test_find(fi, "AliasID") else { assert(false); return }
+    assert(al.kind == .TypeAlias)
+
+    let .Some(c1) = sys_test_find(fi, "MaxItems") else { assert(false); return }
+    assert(c1.kind == .Const)
+    assert(c1.visibility == .Public)
+    let .Some(c2) = sys_test_find(fi, "DefaultRetries") else { assert(false); return }
+    assert(c2.kind == .Const)
+
+    let .Some(run_m) = sys_test_find(fi, "Run") else { assert(false); return }
+    assert(run_m.kind == .Method)
+    assert(run_m.visibility == .Public)
+    assert(run_m.qualified_name == "worker.Service.Run")
+    assert(run_m.doc == "Run executes one job.")
+
+    let .Some(h) = sys_test_find(fi, "helper") else { assert(false); return }
+    assert(h.kind == .Function)
+    assert(h.visibility == .Internal)
+
+    let .Some(tb) = sys_test_find(fi, "TestServiceRun") else { assert(false); return }
+    assert(tb.kind == .Test)
+    assert(tb.visibility == .Public)
+
+    assert(sys_test_has_call(fi, "Run", "helper"))
+    assert(sys_test_has_call(fi, "Run", "fmt.Errorf"))
+    assert(!sys_test_has_call(fi, "Run", "if"))
+    assert(!sys_test_has_call(fi, "Run", "ignoredComment"))
+    assert(!sys_test_has_call(fi, "Run", "ignoredString"))
+    assert(sys_test_has_call(fi, "TestServiceRun", "s.Run"))
+    assert(sys_test_has_call(fi, "TestServiceRun", "helper"))
+}
+
+test "systems extractors fail closed on excessive nesting and serialise deterministically" {
+    let deep_cmt = "${std.text.repeat("/* ", SYS_MAX_DEPTH + 2)}x"
+    let r1 = try { let _ = parse_rust("src/deep.rs", deep_cmt)?; true }
+    match r1 { .Ok(_) => assert(false), .Err(e) => assert(e == .FileTooLarge) }
+
+    let deep_use = "use ${std.text.repeat("{", SYS_MAX_DEPTH + 2)}x"
+    let r2 = try { let _ = parse_rust("src/deep_use.rs", deep_use)?; true }
+    match r2 { .Ok(_) => assert(false), .Err(e) => assert(e == .FileTooLarge) }
+
+    let deep_raw = "const S: &str = r${std.text.repeat("#", SYS_MAX_DEPTH + 2)}\"x\""
+    let r3 = try { let _ = parse_rust("src/deep_raw.rs", deep_raw)?; true }
+    match r3 { .Ok(_) => assert(false), .Err(e) => assert(e == .FileTooLarge) }
+
+    let rf = parse_rust("src/lib.rs", "pub fn ping() {}\n#[test]\nfn it_pings() { ping(); }\n")?
+    let gf = parse_go("pkg/ping/ping.go", "package ping\nfunc Ping() {}\nfunc TestPing(t *testing.T) { Ping() }\n")?
+    let g = sightline.model.RepoGraph.new([rf, gf])?
+    let j = sightline.model.RepoGraph.to_json(g)?
+    assert(j.contains("\"Rust\""))
+    assert(j.contains("\"Go\""))
+    assert(j.contains("\"src/lib.rs\""))
+    assert(j.contains("\"pkg/ping/ping.go\""))
+}
