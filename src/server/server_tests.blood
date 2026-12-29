@@ -1,0 +1,324 @@
+/// Deterministic unit and regression tests for `sightline.server` UDS query daemon.
+/// Zero wall-clock sleeps, zero timing assertions, zero shell exec, zero `pub` items.
+namespace sightline.server
+
+enum ScriptStep {
+    AcceptOk
+    AcceptErr { kind: std.sys.IoKind }
+}
+
+struct MockConnScript {
+    peer_uid: u32
+    peer_err: Option<std.sys.IoKind>
+    inbound: Vec<u8>
+    recv_err: Option<std.sys.IoKind>
+    send_err: Option<std.sys.IoKind>
+    max_recv_chunk: u64
+}
+
+struct MockTransportState {
+    steps: Vec<ScriptStep>
+    step_idx: u64
+    conns: Vec<MockConnScript>
+    conn_idx: u64
+    active_conn: Option<u64>
+    read_pos: u64
+    sent_frames: Vec<Vec<u8>>
+    close_calls: u64
+    max_recv_requested: u64
+}
+
+fn mock_state(steps: Vec<ScriptStep>, conns: Vec<MockConnScript>) -> MockTransportState {
+    MockTransportState {
+        steps: steps.clone(), step_idx: 0, conns: conns.clone(), conn_idx: 0, active_conn: .None,
+        read_pos: 0, sent_frames: [], close_calls: 0, max_recv_requested: 0,
+    }
+}
+
+fn ok_conn(peer_uid: u32, payload: str, max_frame: u64) -> MockConnScript {
+    let framed = encode_frame_bytes(std.bytes.of_str(payload), max_frame) catch { _ => [] }
+    MockConnScript {
+        peer_uid: peer_uid, peer_err: .None, inbound: framed,
+        recv_err: .None, send_err: .None, max_recv_chunk: 0,
+    }
+}
+
+fn raw_header_bytes(len: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES)
+    b.push_u32_be(len)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+layer MockDaemonTransport(box: std.sync.Shared<std.sync.Mutex<MockTransportState>>): DaemonTransport {
+    fn accept_next() fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<MockTransportState, ()>(box) { mut t =>
+            if t.step_idx >= t.steps.len() { fail std.sys.IoError { kind: .Invalid, path: "" } }
+            let step = t.steps[t.step_idx]
+            t.step_idx += 1
+            match step {
+                .AcceptOk => {
+                    t.active_conn = .Some(t.conn_idx)
+                    t.conn_idx += 1
+                    t.read_pos = 0
+                },
+                .AcceptErr { kind } => fail std.sys.IoError { kind: kind, path: "" },
+            }
+        }
+    }
+
+    fn active_peer_uid() -> u32 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<MockTransportState, u32>(box) { mut t =>
+            let .Some(idx) = t.active_conn else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+            let c = t.conns[idx]
+            match c.peer_err {
+                .Some(kind) => fail std.sys.IoError { kind: kind, path: "" },
+                .None => c.peer_uid,
+            }
+        }
+    }
+
+    fn active_recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<MockTransportState, u64>(box) { mut t =>
+            if max_bytes > t.max_recv_requested { t.max_recv_requested = max_bytes }
+            let .Some(idx) = t.active_conn else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+            let c = t.conns[idx]
+            if c.recv_err is .Some(kind) { fail std.sys.IoError { kind: kind, path: "" } }
+            if t.read_pos >= c.inbound.len() { return 0 }
+            let avail = c.inbound.len() - t.read_pos
+            let take = if avail < max_bytes { avail } else { max_bytes }
+            if c.max_recv_chunk > 0 && take > c.max_recv_chunk { take = c.max_recv_chunk }
+            into.push_bytes(c.inbound[t.read_pos..(t.read_pos + take)])
+            t.read_pos += take
+            take
+        }
+    }
+
+    fn active_send_all(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<MockTransportState, ()>(box) { mut t =>
+            let .Some(idx) = t.active_conn else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+            let c = t.conns[idx]
+            if c.send_err is .Some(kind) { fail std.sys.IoError { kind: kind, path: "" } }
+            t.sent_frames.push(bytes.to_vec())
+        }
+    }
+
+    fn close_active() {
+        std.sync.Shared.with_mutex<MockTransportState, ()>(box) { mut t =>
+            if t.active_conn.is_some() {
+                t.active_conn = .None
+                t.close_calls += 1
+            }
+        }
+    }
+}
+
+fn sample_graph() -> sightline.model.RepoGraph {
+    let id = sightline.model.SymbolId.for_symbol(.Blood, "src/lib.blood", "helper", 1) catch { _ => return sightline.model.RepoGraph.empty() }
+    let sym = sightline.model.SymbolNode {
+        id: id, name: "helper", qualified_name: "demo.helper", kind: .Function, visibility: .Public,
+        language: .Blood, path: "src/lib.blood", start_line: 1, end_line: 3,
+        signature: "pub fn helper() -> u64", effects: sightline.model.EffectSet.empty(),
+        fields: [], doc: "", body_hash: "",
+    }
+    let file = sightline.model.FileIndex.new("src/lib.blood", .Blood, "abc", 32, 3, [sym], [], []) catch {
+        _ => return sightline.model.RepoGraph.empty(),
+    }
+    sightline.model.RepoGraph.new([file]) catch { _ => sightline.model.RepoGraph.empty() }
+}
+
+test "strict 0700 mode check rejects permissive special and zero modes" {
+    assert(is_strict_dir_mode_0700(0o040700u16))
+    assert(is_strict_dir_mode_0700(0o0700u16))
+    assert(!is_strict_dir_mode_0700(0u16))
+    assert(!is_strict_dir_mode_0700(0o040755u16))
+    assert(!is_strict_dir_mode_0700(0o040770u16))
+    assert(!is_strict_dir_mode_0700(0o040705u16))
+    assert(!is_strict_dir_mode_0700(0o040600u16))
+    assert(!is_strict_dir_mode_0700(0o041700u16))
+    assert(!is_strict_dir_mode_0700(0o042700u16))
+    assert(!is_strict_dir_mode_0700(0o044700u16))
+}
+
+test "verify_parent_dir_0700 rejects symlinks permissive dirs and missing modes" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/run/sl")?
+        let mem_res = try { verify_parent_dir_0700("/run/sl/d.sock")? }
+        assert(mem_res.is_err())
+    }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "p")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let good_dir = "${root}/d"
+        let bad_dir = "${root}/b"
+        let link_dir = "${root}/l"
+        std.sys.Fs.create_dir_mode(good_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(bad_dir, 0o755u32)?
+        std.sys.Fs.symlink(good_dir, link_dir)?
+
+        let good_sock = "${good_dir}/s"
+        assert(good_sock.len() <= sightline.telemetry.MAX_SOCKET_PATH_BYTES)
+        verify_parent_dir_0700(good_sock)?
+        verify_socket_path_unbound(good_sock)?
+
+        assert((try { verify_parent_dir_0700("${bad_dir}/s")? }).is_err())
+        assert((try { verify_parent_dir_0700("${link_dir}/s")? }).is_err())
+        assert((try { verify_parent_dir_0700("rel/s")? }).is_err())
+        assert((try { verify_parent_dir_0700("${good_dir}/../d/s")? }).is_err())
+
+        let existing_file = "${good_dir}/t"
+        std.sys.Fs.write(existing_file, std.bytes.of_str("x"))?
+        assert((try { verify_socket_path_unbound(existing_file)? }).is_err())
+
+        let sock_link = "${good_dir}/k"
+        std.sys.Fs.symlink(existing_file, sock_link)?
+        assert((try { verify_socket_path_unbound(sock_link)? }).is_err())
+    }
+}
+
+test "peer uid auth uses kernel credentials and rejects mismatched uid" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let my_uid = detect_current_uid()?
+        assert(is_peer_uid_authorised(my_uid, my_uid))
+        verify_peer_uid(my_uid, my_uid)?
+        let wrong_uid = if my_uid == std.u32.MAX { 0u32 } else { my_uid + 1u32 }
+        assert(!is_peer_uid_authorised(wrong_uid, my_uid))
+        assert((try { verify_peer_uid(wrong_uid, my_uid)? }).is_err())
+    }
+}
+
+test "frame encoding and bounds enforce empty and max limits" {
+    assert(clamp_max_frame_bytes(0) == DEFAULT_MAX_FRAME_BYTES)
+    assert(clamp_max_frame_bytes(HARD_MAX_FRAME_BYTES + 10) == HARD_MAX_FRAME_BYTES)
+    assert(clamp_max_frame_bytes(256) == 256)
+
+    let encoded = encode_frame_bytes(std.bytes.of_str("{\"op\":\"ping\"}"), 128)?
+    assert(encoded.len() == FRAME_HEADER_BYTES + 13)
+    assert(decode_frame_header(encoded[0..FRAME_HEADER_BYTES])? == 13)
+
+    assert((try { encode_frame_bytes([], 128)? }).is_err())
+    assert((try { encode_frame_bytes(std.bytes.of_str("0123456789"), 4)? }).is_err())
+    assert((try { decode_frame_header([0u8, 1u8])? }).is_err())
+}
+
+test "serve_daemon contains EPIPE ECONNRESET auth and oversized frame errors" {
+    let uid: u32 = 1000
+    let max_frame: u64 = 128
+    let steps: Vec<ScriptStep> = [
+        .AcceptOk,
+        .AcceptErr { kind: .Other { code: std.os.ECONNRESET } },
+        .AcceptOk, .AcceptOk, .AcceptOk, .AcceptOk, .AcceptOk, .AcceptOk, .AcceptOk,
+    ]
+    let c_ok_first = ok_conn(uid, "{\"op\":\"ping\"}", max_frame)
+    let c_epipe_send = MockConnScript {
+        peer_uid: uid, peer_err: .None,
+        inbound: encode_frame_bytes(std.bytes.of_str("{\"op\":\"ping\"}"), max_frame)?,
+        recv_err: .None, send_err: .Some(.BrokenPipe), max_recv_chunk: 2,
+    }
+    let c_reset_recv = MockConnScript {
+        peer_uid: uid, peer_err: .None, inbound: [],
+        recv_err: .Some(.Other { code: std.os.ECONNRESET }), send_err: .None, max_recv_chunk: 0,
+    }
+    let c_peer_epipe = MockConnScript {
+        peer_uid: uid, peer_err: .Some(.BrokenPipe), inbound: [],
+        recv_err: .None, send_err: .None, max_recv_chunk: 0,
+    }
+    let c_bad_uid = ok_conn(uid + 1u32, "{\"op\":\"stats\"}", max_frame)
+    let c_oversized = MockConnScript {
+        peer_uid: uid, peer_err: .None, inbound: raw_header_bytes(9999u32),
+        recv_err: .None, send_err: .None, max_recv_chunk: 0,
+    }
+    let c_empty_hdr = MockConnScript {
+        peer_uid: uid, peer_err: .None, inbound: raw_header_bytes(0u32),
+        recv_err: .None, send_err: .None, max_recv_chunk: 0,
+    }
+    let c_ok_last = ok_conn(uid, "{\"op\":\"stats\"}", max_frame)
+
+    let box = std.sync.Shared.new_mutex<MockTransportState>(mock_state(steps, [
+        c_ok_first, c_epipe_send, c_reset_recv, c_peer_epipe,
+        c_bad_uid, c_oversized, c_empty_hdr, c_ok_last,
+    ]))
+    defer std.sync.Shared.release_mutex<MockTransportState>(move box)
+
+    let cfg = DaemonConfig.new("/run/test/sightline.sock", uid, max_frame).with_max_connections(9)
+    let handler = GraphQueryHandler.new(sample_graph())
+    let stats = provide { MockDaemonTransport(box) } {
+        serve_daemon(cfg, mut handler)?
+    }
+
+    assert(stats.accepted == 8)
+    assert(stats.handled == 2)
+    assert(stats.accept_errors == 1)
+    assert(stats.auth_rejected == 2)
+    assert(stats.frame_rejected == 2)
+    assert(stats.io_errors == 4)
+    assert(stats.epipe_or_reset_errors == 4)
+
+    std.sync.Shared.with_mutex<MockTransportState, ()>(box) { mut t =>
+        assert(t.close_calls == 8)
+        // Oversized header (9999) was rejected before any payload read > 14 bytes.
+        assert(t.max_recv_requested == 14)
+        assert(t.sent_frames.len() == 2)
+        let last_wire = t.sent_frames[1]
+        let last_body = std.text.from_utf8_slice(last_wire[FRAME_HEADER_BYTES..last_wire.len()]) catch { _ => "" }
+        assert(last_body.contains("\"ok\":true"))
+        assert(last_body.contains("\"files\":1"))
+        assert(last_body.contains("\"symbols\":1"))
+    }
+}
+
+test "query handler handles find_symbol malformed json and unknown op" {
+    let handler = GraphQueryHandler.new(sample_graph())
+    let found_str = std.text.from_utf8(handler.handle_query(std.bytes.of_str("{\"op\":\"find_symbol\",\"name\":\"helper\"}"), 1024))?
+    assert(found_str.contains("\"ok\":true"))
+    assert(found_str.contains("blood:src/lib.blood:helper:1"))
+
+    let bad_str = std.text.from_utf8(handler.handle_query(std.bytes.of_str("{not-json"), 1024))?
+    assert(bad_str.contains("malformed_request"))
+
+    let unk_str = std.text.from_utf8(handler.handle_query(std.bytes.of_str("{\"op\":\"drop\"}"), 1024))?
+    assert(unk_str.contains("unknown_op"))
+}
+
+test "live 0700 UDS daemon authenticates peer and contains disconnected client" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "l")?
+        defer { let _ = try tmp.close() }
+        let sock_dir = "${tmp.path()}/d"
+        std.sys.Fs.create_dir_mode(sock_dir, 0o700u32)?
+        let sock_path = "${sock_dir}/q"
+        assert(sock_path.len() <= sightline.telemetry.MAX_SOCKET_PATH_BYTES)
+
+        let my_uid = detect_current_uid()?
+        let cfg = DaemonConfig.new(sock_path, my_uid, 4096).with_max_connections(2)
+        let state = LiveDaemonState.bind(cfg)?
+        defer LiveDaemonState.release(move state)
+
+        // Queue a disconnected client and a healthy client before entering the accept loop.
+        let drop_client = std.sys.Unix.connect(sock_path)?
+        let _ = try std.sys.Net.close(move drop_client)
+
+        let ok_client = std.sys.Unix.connect(sock_path)?
+        defer { let _ = try std.sys.Net.close(move ok_client) }
+        std.sys.Net.send(ok_client, encode_frame_bytes(std.bytes.of_str("{\"op\":\"stats\"}"), 4096)?)?
+
+        let handler = GraphQueryHandler.new(sample_graph())
+        let stats = provide { LiveDaemonTransport(state) } {
+            serve_daemon(cfg, mut handler)?
+        }
+        assert(stats.accepted == 2)
+        assert(stats.handled == 1)
+        assert(stats.io_errors == 1)
+
+        let hdr = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES)
+        assert(std.sys.Net.recv_upto(ok_client, mut hdr, FRAME_HEADER_BYTES)? == FRAME_HEADER_BYTES)
+        let body_len = decode_frame_header(hdr.view_of())?
+        let body = std.bytes.Bytes.with_capacity(body_len)
+        assert(std.sys.Net.recv_upto(ok_client, mut body, body_len)? == body_len)
+        let resp_str = body.to_str()?
+        assert(resp_str.contains("\"ok\":true"))
+        assert(resp_str.contains("\"files\":1"))
+    }
+}

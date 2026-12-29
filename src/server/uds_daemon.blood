@@ -1,0 +1,468 @@
+/// Hardened `0700` Unix domain socket query daemon for Sightline.
+///
+/// Blood `0.0.25` `std.sys.Fs.lstat` exposes `kind` and `mode` only (not `st_uid`),
+/// matching the BloodPool/Telltale idiom with zero `std.sys.Process` or `/usr/bin/stat` exec.
+/// Parent dirs are checked via `lstat` (must be non-symlink `.Dir` with strict `0700` mode).
+/// Socket binding uses `std.sys.Unix.listen_with_mode` (`0600`), which pins the parent dir,
+/// verifies `geteuid()` inside the runtime, and publishes atomically without clobbering.
+/// Accepted connections enforce kernel peer UID auth (`SO_PEERCRED`/`getpeereid`), bounded
+/// length-prefixed frames (header validated before payload allocation), and full containment
+/// of per-connection I/O errors (`EPIPE`/`ECONNRESET`) inside `serve_daemon`.
+namespace sightline.server
+
+pub const DEFAULT_BACKLOG: i32 = 128
+pub const DEFAULT_SOCKET_MODE: u32 = 0o600u32
+pub const FRAME_HEADER_BYTES: u64 = 4
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 65536
+pub const HARD_MAX_FRAME_BYTES: u64 = 1048576
+pub const DEFAULT_MAX_CONSECUTIVE_ACCEPT_ERRORS: u64 = 16
+const MAX_MATCH_RESULTS: u64 = 64
+
+/// Fail-closed error taxonomy for daemon validation, framing, peer auth, and binding.
+@derive(Copy, Eq, Show)
+pub enum DaemonError {
+    InvalidSocketPath, InsecureParentDir, SymlinkDenied, SocketExists
+    EmptyFrame, FrameTooLarge, UnexpectedEof
+    PeerAuthUnavailable, UnauthorisedPeer, IoFailed, MalformedRequest
+}
+
+/// Configuration for binding and running the hardened UDS query daemon.
+@derive(Eq, Show)
+pub struct DaemonConfig {
+    pub socket_path: str
+    pub expected_uid: u32
+    pub max_frame_bytes: u64
+    pub backlog: i32
+    /// Maximum accept iterations before returning cleanly (`0` runs until fatal stop).
+    pub max_connections: u64
+}
+
+pub fn DaemonConfig.new(socket_path: str, expected_uid: u32, max_frame_bytes: u64) -> DaemonConfig {
+    DaemonConfig {
+        socket_path: socket_path.clone(), expected_uid: expected_uid,
+        max_frame_bytes: clamp_max_frame_bytes(max_frame_bytes),
+        backlog: DEFAULT_BACKLOG, max_connections: 0,
+    }
+}
+
+pub fn DaemonConfig.with_max_connections(cfg: DaemonConfig, limit: u64) -> DaemonConfig {
+    DaemonConfig {
+        socket_path: cfg.socket_path.clone(), expected_uid: cfg.expected_uid,
+        max_frame_bytes: clamp_max_frame_bytes(cfg.max_frame_bytes),
+        backlog: cfg.backlog, max_connections: limit,
+    }
+}
+
+/// Operational counters returned by `serve_daemon`.
+@derive(Copy, Eq, Show)
+pub struct DaemonStats {
+    pub accepted: u64
+    pub handled: u64
+    pub auth_rejected: u64
+    pub frame_rejected: u64
+    pub io_errors: u64
+    pub epipe_or_reset_errors: u64
+    pub accept_errors: u64
+}
+
+pub fn DaemonStats.empty() -> DaemonStats {
+    DaemonStats {
+        accepted: 0, handled: 0, auth_rejected: 0, frame_rejected: 0,
+        io_errors: 0, epipe_or_reset_errors: 0, accept_errors: 0,
+    }
+}
+
+/// Capability service isolating accept/peer/recv/send/close for live sockets and tests.
+pub service DaemonTransport {
+    fn accept_next() fails { std.sys.IoError }
+    fn active_peer_uid() -> u32 fails { std.sys.IoError }
+    fn active_recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError }
+    fn active_send_all(bytes: [u8]) fails { std.sys.IoError }
+    fn close_active()
+}
+
+/// Shared state backing `LiveDaemonTransport` (holds listener and active connection).
+pub struct LiveDaemonState {
+    listener: std.os.Fd
+    active: Option<std.os.Fd>
+}
+
+pub fn LiveDaemonState.bind(cfg: DaemonConfig) -> std.sync.Shared<std.sync.Mutex<LiveDaemonState>> needs { std.sys.Fs, std.sys.Unix } fails { DaemonError } {
+    let listener = bind_daemon_socket(cfg)?
+    std.sync.Shared.new_mutex<LiveDaemonState>(LiveDaemonState { listener: listener, active: .None })
+}
+
+pub fn LiveDaemonState.release(move box: std.sync.Shared<std.sync.Mutex<LiveDaemonState>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with<LiveDaemonState>(move box) { move s =>
+        let LiveDaemonState { listener, active } = s
+        match active {
+            .Some(fd) => { let _ = try std.sys.Net.close(move fd) },
+            .None => {},
+        }
+        let _ = try std.sys.Net.close(move listener)
+    }
+}
+
+priv fn close_active_fd(mut s: LiveDaemonState) needs { std.sys.Net } {
+    let prev = std.Option.take(mut s.active)
+    match prev {
+        .Some(fd) => { let _ = try std.sys.Net.close(move fd) },
+        .None => {},
+    }
+}
+
+/// Production `DaemonTransport` layer backed by `std.sys.Unix` and `std.sys.Net`.
+pub layer LiveDaemonTransport(box: std.sync.Shared<std.sync.Mutex<LiveDaemonState>>): DaemonTransport needs { std.sys.Unix, std.sys.Net } {
+    fn accept_next() fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<LiveDaemonState, ()>(box) { mut s =>
+            close_active_fd(mut s)
+            let conn = std.sys.Unix.accept(s.listener)?
+            let old = std.mem.replace<Option<std.os.Fd>>(mut s.active, .Some(conn))
+            match old {
+                .Some(fd) => { let _ = try std.sys.Net.close(move fd) },
+                .None => {},
+            }
+        }
+    }
+
+    fn active_peer_uid() -> u32 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<LiveDaemonState, u32>(box) { mut s =>
+            match s.active {
+                .Some(fd) => std.os.UnixPeer.uid(std.sys.Unix.peer(fd)?),
+                .None => fail std.sys.IoError { kind: .Invalid, path: "" },
+            }
+        }
+    }
+
+    fn active_recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<LiveDaemonState, u64>(box) { mut s =>
+            match s.active {
+                .Some(fd) => std.sys.Net.recv_upto(fd, mut into, max_bytes)?,
+                .None => fail std.sys.IoError { kind: .Invalid, path: "" },
+            }
+        }
+    }
+
+    fn active_send_all(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<LiveDaemonState, ()>(box) { mut s =>
+            match s.active {
+                .Some(fd) => std.sys.Net.send(fd, bytes)?,
+                .None => fail std.sys.IoError { kind: .Invalid, path: "" },
+            }
+        }
+    }
+
+    fn close_active() {
+        std.sync.Shared.with_mutex<LiveDaemonState, ()>(box) { mut s => close_active_fd(mut s) }
+    }
+}
+
+/// Request handler invoked for each authenticated, bounded frame received by `serve_daemon`.
+pub trait QueryHandler {
+    fn handle_query(mut handler: Self, request: [u8], max_response_bytes: u64) -> std.Vec<u8>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaemonRequest { pub op: str, pub name: str = "" }
+
+@derive(Eq, Show, std.Json)
+pub struct DaemonResponse {
+    pub ok: bool, pub op: str, pub files: u64 = 0, pub symbols: u64 = 0
+    pub error: str = "", pub matches: Vec<str> = []
+}
+
+/// Read-only query handler serving `ping`, `stats`, and `find_symbol` over a `RepoGraph`.
+pub struct GraphQueryHandler { graph: sightline.model.RepoGraph }
+
+pub fn GraphQueryHandler.new(graph: sightline.model.RepoGraph) -> GraphQueryHandler {
+    GraphQueryHandler { graph: graph.clone() }
+}
+
+impl QueryHandler for GraphQueryHandler {
+    fn handle_query(mut handler: GraphQueryHandler, request: [u8], max_response_bytes: u64) -> std.Vec<u8> {
+        let limit = clamp_max_frame_bytes(max_response_bytes)
+        let req = parse_daemon_request(request) catch { _ => return encode_error_response("malformed_request", limit) }
+        let resp = if req.op == "ping" {
+            DaemonResponse { ok: true, op: "ping", files: 0, symbols: 0, error: "", matches: [] }
+        } else if req.op == "stats" {
+            DaemonResponse { ok: true, op: "stats", files: handler.graph.files.len(), symbols: count_graph_symbols(handler.graph), error: "", matches: [] }
+        } else if req.op == "find_symbol" {
+            let matches = find_symbol_ids(handler.graph, req.name, MAX_MATCH_RESULTS)
+            DaemonResponse { ok: true, op: "find_symbol", files: handler.graph.files.len(), symbols: matches.len(), error: "", matches: matches }
+        } else {
+            return encode_error_response("unknown_op", limit)
+        }
+        let encoded = std.json.encode(resp)
+        if encoded.len() > limit { return encode_error_response("response_too_large", limit) }
+        std.bytes.of_str(encoded)
+    }
+}
+
+/// True only for exact `0700` owner-only dir mode; rejects `0`, group/other, and special bits.
+pub fn is_strict_dir_mode_0700(mode: u16) -> bool {
+    mode != 0u16 && (mode & 0o7777u16) == 0o700u16
+}
+
+/// Clamps a configured frame size into `1..=HARD_MAX_FRAME_BYTES` (`0` selects default).
+pub fn clamp_max_frame_bytes(raw: u64) -> u64 {
+    if raw == 0 { return DEFAULT_MAX_FRAME_BYTES }
+    if raw > HARD_MAX_FRAME_BYTES { return HARD_MAX_FRAME_BYTES }
+    raw
+}
+
+/// True only when the kernel-reported peer UID matches `expected_uid`.
+pub fn is_peer_uid_authorised(peer_uid: u32, expected_uid: u32) -> bool { peer_uid == expected_uid }
+
+/// Fails closed with `.UnauthorisedPeer` unless `peer_uid == expected_uid`.
+pub fn verify_peer_uid(peer_uid: u32, expected_uid: u32) fails { DaemonError } {
+    if !is_peer_uid_authorised(peer_uid, expected_uid) { fail .UnauthorisedPeer }
+}
+
+/// True when `kind` represents `EPIPE` (`BrokenPipe`) or `ECONNRESET`.
+pub fn is_epipe_or_reset_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .BrokenPipe => true,
+        .Other { code } => code == std.os.ECONNRESET || code == std.os.EPIPE,
+        _ => false,
+    }
+}
+
+/// True for transient accept errors counted without terminating the daemon.
+pub fn is_transient_accept_error(err: std.sys.IoError) -> bool {
+    if is_epipe_or_reset_kind(err.kind) { return true }
+    err.kind == .WouldBlock || err.kind == .TimedOut
+}
+
+/// Verifies `socket_path` is a valid POSIX path whose parent is a non-symlink `0700` dir.
+pub fn verify_parent_dir_0700(socket_path: str) needs { std.sys.Fs } fails { DaemonError } {
+    if !sightline.telemetry.validate_socket_path(socket_path) { fail .InvalidSocketPath }
+    let parent = std.path.parent_in(.Posix, socket_path) catch { _ => fail .InvalidSocketPath }
+    if parent.is_empty() || parent == "/" { fail .InsecureParentDir }
+    let p_stat = std.sys.Fs.lstat(parent) catch { _ => fail .InsecureParentDir }
+    if p_stat.kind == .Symlink { fail .SymlinkDenied }
+    if p_stat.kind != .Dir || !is_strict_dir_mode_0700(p_stat.mode) { fail .InsecureParentDir }
+}
+
+/// Fails closed if `socket_path` already exists (rejecting symlinks distinctly).
+pub fn verify_socket_path_unbound(socket_path: str) needs { std.sys.Fs } fails { DaemonError } {
+    let probe = try { std.sys.Fs.lstat(socket_path)? }
+    match probe {
+        .Ok(st) => if st.kind == .Symlink { fail .SymlinkDenied } else { fail .SocketExists },
+        .Err(err) => if err.kind != .NotFound { fail .IoFailed },
+    }
+}
+
+/// Detects the current process effective UID via a transient socketpair and kernel peer creds.
+pub fn detect_current_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let (a, b) = std.sys.Unix.pair() catch { _ => fail .PeerAuthUnavailable }
+    let uid_res = try { std.os.UnixPeer.uid(std.sys.Unix.peer(a)?) }
+    let _ = try std.sys.Net.close(move a)
+    let _ = try std.sys.Net.close(move b)
+    match uid_res { .Ok(uid) => uid, .Err(_) => fail .PeerAuthUnavailable }
+}
+
+/// Validates parent dir permissions and atomically binds a `0600` listening UDS socket.
+pub fn bind_daemon_socket(cfg: DaemonConfig) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix } fails { DaemonError } {
+    verify_parent_dir_0700(cfg.socket_path)?
+    verify_socket_path_unbound(cfg.socket_path)?
+    let backlog = if cfg.backlog <= 0 { DEFAULT_BACKLOG } else { cfg.backlog }
+    std.sys.Unix.listen_with_mode(cfg.socket_path, backlog, DEFAULT_SOCKET_MODE) catch {
+        err => if err.kind == .Exists { fail .SocketExists } else { fail .IoFailed },
+    }
+}
+
+/// Decodes a 4-byte big-endian frame payload length header.
+pub fn decode_frame_header(header: [u8]) -> u64 fails { DaemonError } {
+    if header.len() != FRAME_HEADER_BYTES { fail .UnexpectedEof }
+    (header[0].to_u64() << 24) | (header[1].to_u64() << 16)
+        | (header[2].to_u64() << 8) | header[3].to_u64()
+}
+
+/// Encodes `payload` with a 4-byte big-endian length prefix after enforcing frame bounds.
+pub fn encode_frame_bytes(payload: [u8], max_frame_bytes: u64) -> std.Vec<u8> fails { DaemonError } {
+    let limit = clamp_max_frame_bytes(max_frame_bytes)
+    if payload.len() == 0 { fail .EmptyFrame }
+    if payload.len() > limit { fail .FrameTooLarge }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a single bounded length-prefixed frame, validating header size before allocation.
+pub fn read_bounded_frame(max_frame_bytes: u64) -> std.bytes.Bytes needs { DaemonTransport } fails { DaemonError, std.sys.IoError } {
+    let limit = clamp_max_frame_bytes(max_frame_bytes)
+    let hdr = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES)
+    read_exact_bounded(mut hdr, FRAME_HEADER_BYTES)?
+    let payload_len = decode_frame_header(hdr.view_of())?
+    if payload_len == 0 { fail .EmptyFrame }
+    if payload_len > limit { fail .FrameTooLarge }
+    let body = std.bytes.Bytes.with_capacity(payload_len)
+    read_exact_bounded(mut body, payload_len)?
+    body
+}
+
+/// Writes a single bounded length-prefixed frame to the active connection.
+pub fn write_bounded_frame(payload: [u8], max_frame_bytes: u64) needs { DaemonTransport } fails { DaemonError, std.sys.IoError } {
+    DaemonTransport.active_send_all(encode_frame_bytes(payload, max_frame_bytes)?)?
+}
+
+/// Runs the production hardened UDS daemon accept loop with full per-connection error containment.
+///
+/// Every accepted connection undergoes peer UID auth and bounded frame validation. All
+/// per-connection errors (including `EPIPE` and `ECONNRESET`) are counted in `DaemonStats`,
+/// the connection is closed, and the accept loop continues without crashing the daemon.
+pub fn serve_daemon<H: QueryHandler>(
+    cfg: DaemonConfig, mut handler: H,
+) -> DaemonStats needs { DaemonTransport } fails { DaemonError } {
+    let stats = DaemonStats.empty()
+    let attempts: u64 = 0
+    let consecutive_accept_errors: u64 = 0
+    while cfg.max_connections == 0 || attempts < cfg.max_connections {
+        attempts += 1
+        match (try { DaemonTransport.accept_next()? }) {
+            .Ok(_) => {
+                consecutive_accept_errors = 0
+                stats.accepted += 1
+                handle_one_conn(cfg, mut handler, mut stats)
+            },
+            .Err(err) => {
+                if !is_transient_accept_error(err) { fail .IoFailed }
+                stats.accept_errors += 1
+                stats.io_errors += 1
+                if is_epipe_or_reset_kind(err.kind) { stats.epipe_or_reset_errors += 1 }
+                consecutive_accept_errors += 1
+                if consecutive_accept_errors >= DEFAULT_MAX_CONSECUTIVE_ACCEPT_ERRORS { break }
+            },
+        }
+    }
+    stats
+}
+
+priv enum ConnFault {
+    Unauthorised
+    PeerAuthIo { reset_or_pipe: bool }
+    FrameRejected
+    Io { reset_or_pipe: bool }
+}
+
+priv fn handle_one_conn<H: QueryHandler>(
+    cfg: DaemonConfig, mut handler: H, mut stats: DaemonStats,
+) needs { DaemonTransport } {
+    let limit = clamp_max_frame_bytes(cfg.max_frame_bytes)
+    if check_active_peer(cfg.expected_uid) is .Some(f) {
+        record_fault(f, mut stats)
+        DaemonTransport.close_active()
+        return
+    }
+    let req_bytes = std.bytes.Bytes.new()
+    if recv_active_frame(limit, mut req_bytes) is .Some(f) {
+        record_fault(f, mut stats)
+        DaemonTransport.close_active()
+        return
+    }
+    let resp = handler.handle_query(req_bytes.view_of(), limit)
+    if send_active_frame(resp, limit) is .Some(f) {
+        record_fault(f, mut stats)
+    } else {
+        stats.handled += 1
+    }
+    DaemonTransport.close_active()
+}
+
+priv fn check_active_peer(expected_uid: u32) -> Option<ConnFault> needs { DaemonTransport } {
+    let uid = DaemonTransport.active_peer_uid() catch {
+        err => return .Some(.PeerAuthIo { reset_or_pipe: is_epipe_or_reset_kind(err.kind) }),
+    }
+    verify_peer_uid(uid, expected_uid) catch { _ => return .Some(.Unauthorised) }
+    .None
+}
+
+priv fn classify_daemon_error(err: DaemonError) -> ConnFault {
+    match err {
+        .EmptyFrame | .FrameTooLarge => .FrameRejected,
+        .InvalidSocketPath | .InsecureParentDir | .SymlinkDenied
+        | .SocketExists | .UnexpectedEof | .PeerAuthUnavailable
+        | .UnauthorisedPeer | .IoFailed | .MalformedRequest => .Io { reset_or_pipe: false },
+    }
+}
+
+priv fn recv_active_frame(limit: u64, mut out: std.bytes.Bytes) -> Option<ConnFault> needs { DaemonTransport } {
+    try {
+        out.push_bytes(read_bounded_frame(limit)?.view_of())
+        .None
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Some(.Io { reset_or_pipe: is_epipe_or_reset_kind(kind) }),
+        e => .Some(classify_daemon_error(e)),
+    }
+}
+
+priv fn send_active_frame(payload: [u8], limit: u64) -> Option<ConnFault> needs { DaemonTransport } {
+    try {
+        write_bounded_frame(payload, limit)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Some(.Io { reset_or_pipe: is_epipe_or_reset_kind(kind) }),
+        e => .Some(classify_daemon_error(e)),
+    }
+}
+
+priv fn record_fault(fault: ConnFault, mut stats: DaemonStats) {
+    match fault {
+        .Unauthorised => { stats.auth_rejected += 1 },
+        .PeerAuthIo { reset_or_pipe } => {
+            stats.auth_rejected += 1
+            stats.io_errors += 1
+            if reset_or_pipe { stats.epipe_or_reset_errors += 1 }
+        },
+        .FrameRejected => { stats.frame_rejected += 1 },
+        .Io { reset_or_pipe } => {
+            stats.io_errors += 1
+            if reset_or_pipe { stats.epipe_or_reset_errors += 1 }
+        },
+    }
+}
+
+priv fn read_exact_bounded(mut into: std.bytes.Bytes, exact_len: u64) needs { DaemonTransport } fails { DaemonError, std.sys.IoError } {
+    let remaining = exact_len
+    while remaining > 0 {
+        let got = DaemonTransport.active_recv_upto(mut into, remaining)?
+        if got == 0 || got > remaining { fail .UnexpectedEof }
+        remaining -= got
+    }
+}
+
+priv fn parse_daemon_request(raw: [u8]) -> DaemonRequest fails { DaemonError } {
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail .MalformedRequest }
+    let req: DaemonRequest = std.json.decode(text) catch { _ => fail .MalformedRequest }
+    if req.op.is_empty() { fail .MalformedRequest }
+    req
+}
+
+priv fn encode_error_response(code: str, limit: u64) -> std.Vec<u8> {
+    let encoded = std.json.encode(DaemonResponse { ok: false, op: "", files: 0, symbols: 0, error: code.clone(), matches: [] })
+    if encoded.len() <= limit { return std.bytes.of_str(encoded) }
+    std.bytes.of_str("{\"ok\":false}")
+}
+
+priv fn count_graph_symbols(graph: sightline.model.RepoGraph) -> u64 {
+    let total: u64 = 0
+    for i in 0..graph.files.len() { total += graph.files[i].symbols.len() }
+    total
+}
+
+priv fn find_symbol_ids(graph: sightline.model.RepoGraph, needle: str, max_hits: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if needle.is_empty() { return out }
+    for i in 0..graph.files.len() {
+        let syms = graph.files[i].symbols
+        for j in 0..syms.len() {
+            let sym = syms[j]
+            if sym.name == needle || sym.qualified_name == needle {
+                out.push(sym.id.value.clone())
+                if out.len() >= max_hits { return out }
+            }
+        }
+    }
+    out
+}
