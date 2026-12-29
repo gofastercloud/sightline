@@ -1,0 +1,337 @@
+/// Deterministic unit tests for the Blood 0.0.25 lexer and extractor in `sightline.parser`.
+namespace sightline.parser
+
+fn find_sym(fi: sightline.model.FileIndex, name: str) -> Option<view sightline.model.SymbolNode> {
+    for i in 0..fi.symbols.len() {
+        if fi.symbols[i].name == name { return fi.symbols.get_view(i) }
+    }
+    .None
+}
+
+fn has_call(fi: sightline.model.FileIndex, caller_name: str, callee_name: str) -> bool {
+    for i in 0..fi.calls.len() {
+        let c = fi.calls[i]
+        if c.callee_name == callee_name && c.caller.value.contains(":${caller_name}:") { return true }
+    }
+    false
+}
+
+fn count_kind(fi: sightline.model.FileIndex, kind: sightline.model.SymbolKind) -> u64 {
+    let n: u64 = 0
+    for i in 0..fi.symbols.len() {
+        if fi.symbols[i].kind == kind { n += 1 }
+    }
+    n
+}
+
+test "lexer strips line nested block comments and preserves strings with interpolation" {
+    let dollar = "$"
+    let src: Vec<str> = [
+        "/// doc line",
+        "//// divider ignored",
+        "// fn phantom_line() {}",
+        "/* outer /* fn phantom_nested() {} */ still comment */",
+        "let msg = \"hello \\\"world\\\" fn phantom_str() {}\"",
+        "let interp = \"pre ${dollar}{greet(\"inner\")} fn phantom_interp() {}\"",
+        "let multi = \"line one",
+        "line two\"",
+        "let ch = '\\''",
+        "fn real() {}",
+    ]
+    let joined = std.text.join(src, "\n")
+    let toks = lex_blood(joined)?
+    let docs: u64 = 0
+    let strs: u64 = 0
+    let chars: u64 = 0
+    let real_line: u64 = 0
+    for i in 0..toks.len() {
+        let t = toks[i]
+        let txt = joined[t.start..t.end]
+        if t.kind == .DocComment { docs += 1 }
+        if t.kind == .Str { strs += 1 }
+        if t.kind == .Char { chars += 1 }
+        assert(txt != "phantom_line")
+        assert(txt != "phantom_nested")
+        assert(txt != "phantom_str")
+        assert(txt != "phantom_interp")
+        if txt == "real" { real_line = t.line }
+    }
+    assert(docs == 1)
+    assert(strs == 3)
+    assert(chars == 1)
+    assert(real_line == 10)
+
+    let fi = parse_blood("src/demo.blood", joined)?
+    assert(fi.symbols.len() == 1)
+    assert(find_sym(fi, "real").is_some())
+    assert(find_sym(fi, "phantom_line").is_none())
+    assert(find_sym(fi, "phantom_nested").is_none())
+    assert(find_sym(fi, "phantom_str").is_none())
+    assert(find_sym(fi, "phantom_interp").is_none())
+}
+
+test "lexer fails closed on excessive comment and brace nesting and handles unclosed literals" {
+    let deep_comment = "${std.text.repeat("/* ", MAX_NESTING_DEPTH + 2)}x"
+    let r1 = try { let _ = lex_blood(deep_comment)?; true }
+    match r1 {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == .FileTooLarge),
+    }
+
+    let dollar = "$"
+    let open_interp = "${dollar}{"
+    let deep_interp = "\"${std.text.repeat(open_interp, MAX_NESTING_DEPTH + 2)}x"
+    let r2 = try { let _ = lex_blood(deep_interp)?; true }
+    match r2 {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == .FileTooLarge),
+    }
+
+    let unclosed = "fn ok() {}\nlet s = \"unterminated\nlet c = 'x"
+    let fi = parse_blood("src/unclosed.blood", unclosed)?
+    assert(find_sym(fi, "ok").is_some())
+
+    let deep_brace = "fn f() ${std.text.repeat("{", MAX_NESTING_DEPTH + 2)}"
+    let r3 = try { let _ = parse_blood("src/deep.blood", deep_brace)?; true }
+    match r3 {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == .FileTooLarge),
+    }
+}
+
+test "extracts namespace visibility docs attributes types traits services and impl methods" {
+    let src: Vec<str> = [
+        "namespace sightline.demo",
+        "/// Error enum for demo.",
+        "@derive(Copy, Eq, Show)",
+        "pub enum Status {",
+        "    Idle,",
+        "    Running { step: u64 },",
+        "    Done",
+        "}",
+        "/// Config record.",
+        "@derive(Eq)",
+        "pub struct Config {",
+        "    pub name: str",
+        "    priv retries: u64 = 3",
+        "}",
+        "pub type Count = u64",
+        "pub const MAX_ITEMS: u64 = 64",
+        "pub trait Runner {",
+        "    fn run(c: Config) -> u64",
+        "}",
+        "pub service Clock {",
+        "    fn now() -> u64",
+        "}",
+        "impl Runner for Config {",
+        "    pub fn run(c: Config) -> u64 { helper(c.retries) }",
+        "}",
+        "/// Internal helper.",
+        "fn helper(n: u64) -> u64 { n }",
+        "priv fn hidden() -> bool { false }",
+        "pub fn Config.label(c: Config) -> str { c.name }",
+    ]
+    let fi = parse_blood("src/demo.blood", std.text.join(src, "\n"))?
+    assert(fi.language == .Blood)
+    assert(count_kind(fi, .Module) == 1)
+    assert(count_kind(fi, .Enum) == 1)
+    assert(count_kind(fi, .Struct) == 1)
+    assert(count_kind(fi, .TypeAlias) == 1)
+    assert(count_kind(fi, .Const) == 1)
+    assert(count_kind(fi, .Trait) == 1)
+    assert(count_kind(fi, .Service) == 1)
+    assert(count_kind(fi, .Impl) == 1)
+    assert(count_kind(fi, .Method) == 2)
+    assert(count_kind(fi, .Function) == 2)
+
+    let .Some(ns) = find_sym(fi, "sightline.demo") else { assert(false); return }
+    assert(ns.kind == .Module)
+    assert(ns.qualified_name == "sightline.demo")
+
+    let .Some(st) = find_sym(fi, "Status") else { assert(false); return }
+    assert(st.visibility == .Public)
+    assert(st.qualified_name == "sightline.demo.Status")
+    assert(st.doc == "Error enum for demo.")
+    assert(st.fields.len() == 3)
+    assert(st.fields[0] == "Idle")
+    assert(st.fields[1] == "Running")
+    assert(st.fields[2] == "Done")
+
+    let .Some(cfg) = find_sym(fi, "Config") else { assert(false); return }
+    assert(cfg.doc == "Config record.")
+    assert(cfg.fields.len() == 2)
+    assert(cfg.fields[0] == "pub name: str")
+    assert(cfg.fields[1] == "priv retries: u64 = 3")
+
+    let .Some(h) = find_sym(fi, "helper") else { assert(false); return }
+    assert(h.visibility == .Internal)
+    assert(h.doc == "Internal helper.")
+
+    let .Some(hid) = find_sym(fi, "hidden") else { assert(false); return }
+    assert(hid.visibility == .Private)
+
+    let .Some(lbl) = find_sym(fi, "Config.label") else { assert(false); return }
+    assert(lbl.kind == .Method)
+    assert(lbl.visibility == .Public)
+
+    let .Some(run_m) = find_sym(fi, "run") else { assert(false); return }
+    assert(run_m.kind == .Method)
+    assert(has_call(fi, "run", "helper"))
+}
+
+test "extracts needs fails ensures guards and bodyless declarations" {
+    let src: Vec<str> = [
+        "namespace sightline.eff",
+        "pub fn load_cfg(path: str) -> str",
+        "    needs { std.sys.Fs, std.sys.Clock, std.sys.Fs }",
+        "    fails { IoError, Malformed }",
+        "    ensures { out => !out.is_empty() }",
+        "{",
+        "    std.sys.Fs.read_text(path)?",
+        "}",
+        "pub fn stub_decl(x: u64) -> u64 needs { Console } fails { BadInput }",
+        "priv fn pure_calc(x: u64) -> u64 { x + 1 }",
+    ]
+    let fi = parse_blood("src/eff.blood", std.text.join(src, "\n"))?
+    let .Some(load) = find_sym(fi, "load_cfg") else { assert(false); return }
+    assert(load.visibility == .Public)
+    assert(load.start_line == 2)
+    assert(load.end_line == 8)
+    assert(load.effects.needs.len() == 2)
+    assert(load.effects.needs[0] == "std.sys.Clock")
+    assert(load.effects.needs[1] == "std.sys.Fs")
+    assert(load.effects.fails.len() == 2)
+    assert(load.effects.fails[0] == "IoError")
+    assert(load.effects.fails[1] == "Malformed")
+    assert(load.signature.contains("fn load_cfg"))
+    assert(has_call(fi, "load_cfg", "std.sys.Fs.read_text"))
+
+    let .Some(stub) = find_sym(fi, "stub_decl") else { assert(false); return }
+    assert(stub.effects.needs.len() == 1)
+    assert(stub.effects.needs[0] == "Console")
+    assert(stub.effects.fails.len() == 1)
+    assert(stub.effects.fails[0] == "BadInput")
+    assert(stub.start_line == stub.end_line)
+
+    let .Some(pure) = find_sym(fi, "pure_calc") else { assert(false); return }
+    assert(sightline.model.EffectSet.is_empty(pure.effects))
+}
+
+test "extracts test blocks imports aliases relative imports and call sites" {
+    let src: Vec<str> = [
+        "namespace sightline.sample",
+        "import sightline.model",
+        "import std.text as txt",
+        "use .local_mod as loc",
+        "use self.helper",
+        "use super.common",
+        "priv fn double_it(x: u64) -> u64 { x * 2 }",
+        "pub fn compute(x: u64) -> u64 {",
+        "    if x == 0 { return 0 }",
+        "    let y = double_it(x)",
+        "    let z = parse_num<u64>(y)",
+        "    // ignored_comment_call()",
+        "    let msg = \"ignored_string_call()\"",
+        "    std.text.join([msg], \",\")",
+        "    z",
+        "}",
+        "test \"compute doubles input\" needs { Console } {",
+        "    assert(compute(2) == 4)",
+        "}",
+    ]
+    let fi = parse_blood("src/sample.blood", std.text.join(src, "\n"))?
+    assert(fi.imports.len() == 5)
+    assert(fi.imports[0].target == "sightline.model")
+    assert(fi.imports[0].alias == "")
+    assert(!fi.imports[0].is_relative)
+    assert(fi.imports[1].target == "std.text")
+    assert(fi.imports[1].alias == "txt")
+    assert(!fi.imports[1].is_relative)
+    assert(fi.imports[2].target == ".local_mod")
+    assert(fi.imports[2].alias == "loc")
+    assert(fi.imports[2].is_relative)
+    assert(fi.imports[3].target == "self.helper")
+    assert(fi.imports[3].is_relative)
+    assert(fi.imports[4].target == "super.common")
+    assert(fi.imports[4].is_relative)
+
+    assert(has_call(fi, "compute", "double_it"))
+    assert(has_call(fi, "compute", "parse_num"))
+    assert(has_call(fi, "compute", "std.text.join"))
+    assert(!has_call(fi, "compute", "if"))
+    assert(!has_call(fi, "compute", "return"))
+    assert(!has_call(fi, "compute", "ignored_comment_call"))
+    assert(!has_call(fi, "compute", "ignored_string_call"))
+
+    let resolved = false
+    for i in 0..fi.calls.len() {
+        if fi.calls[i].callee_name == "double_it" && fi.calls[i].callee_id.is_some() {
+            resolved = true
+        }
+    }
+    assert(resolved)
+
+    let .Some(tb) = find_sym(fi, "compute doubles input") else { assert(false); return }
+    assert(tb.kind == .Test)
+    assert(tb.visibility == .Private)
+    assert(tb.effects.needs.len() == 1)
+    assert(tb.effects.needs[0] == "Console")
+    assert(has_call(fi, "compute doubles input", "assert"))
+    assert(has_call(fi, "compute doubles input", "compute"))
+}
+
+test "produces deterministic hashes handles crlf empty input duplicate lines and graph json" {
+    let empty = parse_blood("src/empty.blood", "")?
+    assert(empty.line_count == 0)
+    assert(empty.byte_len == 0)
+    assert(empty.symbols.is_empty())
+    assert(empty.content_hash.len() == 16)
+
+    let s1 = "namespace demo\r\npub fn dup() -> u64 { 1 } pub fn dup() -> u64 { 2 }\r\n"
+    let f1 = parse_blood("./src//dup.blood", s1)?
+    let f2 = parse_blood("src/dup.blood", s1)?
+    assert(f1.path == "src/dup.blood")
+    assert(f1.content_hash == f2.content_hash)
+    assert(f1.line_count == 2)
+    assert(f1.symbols.len() == 3)
+    assert(f1.symbols[1].id.value != f1.symbols[2].id.value)
+
+    let g = sightline.model.RepoGraph.new([f1])?
+    let json = sightline.model.RepoGraph.to_json(g)?
+    assert(json.contains("\"schema_version\":1"))
+    assert(json.contains("\"Blood\""))
+    assert(json.contains("\"src/dup.blood\""))
+}
+
+test "bounds generic angle bracket scanning at terminators newlines and scan cap" {
+    let long_chain = std.text.repeat("x + ", MAX_GENERIC_SCAN)
+    let many_cmp = std.text.repeat("a < b; ", 1000)
+    let src: Vec<str> = [
+        "namespace sightline.bounds",
+        "pub fn check_cmps(a: u64, b: u64, c: u64, d: u64) -> u64 {",
+        "    let _ = semi < b; let _ = c > (d);",
+        "    let _ = nl < b",
+        "    let _ = c > (d)",
+        "    if brace < b { let _ = c > (d) }",
+        "    { let _ = close_b < b } let _ = c > (d)",
+        "    let _ = capped < ${long_chain} c > (d)",
+        "    let _ = wrap<Map<str, Vec<u64>>>(a)",
+        "    ${many_cmp}",
+        "    after_many(a)",
+        "}",
+        "pub fn unclosed_gen<T",
+        "pub fn after_unclosed() -> u64 { after_many(1) }",
+    ]
+    let fi = parse_blood("src/bounds.blood", std.text.join(src, "\n"))?
+    assert(find_sym(fi, "check_cmps").is_some())
+    assert(find_sym(fi, "after_unclosed").is_some())
+    assert(!has_call(fi, "check_cmps", "semi"))
+    assert(!has_call(fi, "check_cmps", "nl"))
+    assert(!has_call(fi, "check_cmps", "brace"))
+    assert(!has_call(fi, "check_cmps", "close_b"))
+    assert(!has_call(fi, "check_cmps", "capped"))
+    assert(!has_call(fi, "check_cmps", "a"))
+    assert(has_call(fi, "check_cmps", "wrap"))
+    assert(has_call(fi, "check_cmps", "after_many"))
+    assert(has_call(fi, "after_unclosed", "after_many"))
+}

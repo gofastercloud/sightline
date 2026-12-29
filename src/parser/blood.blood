@@ -1,0 +1,462 @@
+/// Bounded, comment- and string-aware Blood 0.0.25 lexer and symbol-graph extractor.
+namespace sightline.parser
+
+/// Hard denial-of-service bounds enforced during Blood lexing and extraction.
+pub const MAX_TOKENS_PER_FILE: u64 = 250000
+pub const MAX_NESTING_DEPTH: u64 = 256
+pub const MAX_GENERIC_SCAN: u64 = 128
+
+/// Token classification emitted by `lex_blood`.
+@derive(Copy, Eq, Show)
+pub enum TokenKind { Ident, Str, Char, Punct, Num, DocComment }
+
+/// Byte-span token carrying its 1-indexed source line.
+@derive(Copy, Eq, Show)
+pub struct BloodToken { pub kind: TokenKind, pub start: u64, pub end: u64, pub line: u64 }
+
+priv struct ScanStep { next: u64, newlines: u64 }
+priv struct EffectScan { hdr_end: u64, body_open: u64, body_close: u64, has_body: bool, needs: Vec<str>, fails: Vec<str> }
+
+priv struct ParserState {
+    path: str, source: str, tokens: Vec<BloodToken>, ns: str,
+    pending_vis: sightline.model.Visibility, has_vis: bool, doc_lines: Vec<str>,
+    symbols: Vec<sightline.model.SymbolNode>, imports: Vec<sightline.model.ImportEdge>,
+    calls: Vec<sightline.model.CallEdge>, used_ids: Vec<str>,
+}
+
+/// Tokenises Blood 0.0.25 source text while stripping comments and respecting strings.
+pub fn lex_blood(source: str) -> Vec<BloodToken> fails { sightline.model.GraphError } {
+    if source.len() > sightline.model.MAX_FILE_BYTES { fail .FileTooLarge }
+    let tokens: Vec<BloodToken> = []; let i: u64 = 0; let line: u64 = 1
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == 0x0a { line += 1; i += 1; continue }
+        if b == 0x20 || b == 0x09 || b == 0x0d { i += 1; continue }
+        let step = lex_next(source, i, line, mut tokens)?; i = step.next; line += step.newlines
+    }
+    tokens
+}
+
+priv fn lex_next(s: str, i: u64, line: u64, mut tokens: Vec<BloodToken>) -> ScanStep fails { sightline.model.GraphError } {
+    let b = s.byte(i); let nb: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    if b == 0x2f && nb == 0x2f {
+        let is_doc = i + 2 < s.len() && s.byte(i + 2) == 0x2f && !(i + 3 < s.len() && s.byte(i + 3) == 0x2f)
+        let end = i + 2; while end < s.len() && s.byte(end) != 0x0a { end += 1 }
+        if is_doc { push_tok(mut tokens, .DocComment, i + 3, end, line)? }
+        return ScanStep { next: end, newlines: 0 }
+    }
+    if b == 0x2f && nb == 0x2a { return skip_block_comment(s, i)? }
+    if b == 0x22 { let st = skip_string(s, i)?; push_tok(mut tokens, .Str, i, st.next, line)?; return st }
+    if b == 0x27 { let st = skip_char(s, i); push_tok(mut tokens, .Char, i, st.next, line)?; return st }
+    if is_ident_start(b) { let end = scan_word(s, i, false); push_tok(mut tokens, .Ident, i, end, line)?; return ScanStep { next: end, newlines: 0 } }
+    if is_digit(b) { let end = scan_word(s, i, true); push_tok(mut tokens, .Num, i, end, line)?; return ScanStep { next: end, newlines: 0 } }
+    push_tok(mut tokens, .Punct, i, i + 1, line)?; ScanStep { next: i + 1, newlines: 0 }
+}
+
+/// Parses a Blood 0.0.25 source file into a canonical, validated `FileIndex`.
+pub fn parse_blood(path: str, source: str) -> sightline.model.FileIndex fails { sightline.model.GraphError } {
+    if source.len() > sightline.model.MAX_FILE_BYTES { fail .FileTooLarge }
+    let st = ParserState {
+        path: path.clone(), source: source.clone(), tokens: lex_blood(source)?,
+        ns: "", pending_vis: .Internal, has_vis: false, doc_lines: [],
+        symbols: [], imports: [], calls: [], used_ids: [],
+    }
+    parse_stream(mut st, 0, st.tokens.len(), false)?
+    resolve_local_calls(mut st)
+    sightline.model.FileIndex.new(path, .Blood, fnv1a_hex(source), source.len(), count_lines(source), st.symbols, st.imports, st.calls)?
+}
+
+priv fn push_tok(mut tokens: Vec<BloodToken>, kind: TokenKind, start: u64, end: u64, line: u64) fails { sightline.model.GraphError } {
+    if tokens.len() >= MAX_TOKENS_PER_FILE { fail .FileTooLarge }
+    tokens.push(BloodToken { kind: kind, start: start, end: end, line: line })
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 0x30 && b <= 0x39 }
+priv fn is_ident_start(b: u8) -> bool { (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x5f }
+priv fn is_ident_cont(b: u8) -> bool { is_ident_start(b) || is_digit(b) }
+
+priv fn scan_word(s: str, start: u64, is_num: bool) -> u64 {
+    let i = start + 1
+    while i < s.len() && (is_ident_cont(s.byte(i)) || (is_num && s.byte(i) == 0x2e && i + 1 < s.len() && is_digit(s.byte(i + 1)))) { i += 1 }
+    i
+}
+
+priv fn skip_block_comment(s: str, start: u64) -> ScanStep fails { sightline.model.GraphError } {
+    let i = start + 2; let depth: u64 = 1; let newlines: u64 = 0
+    while i < s.len() && depth > 0 {
+        let b = s.byte(i)
+        let nb: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        if b == 0x0a { newlines += 1; i += 1 }
+        else if b == 0x2f && nb == 0x2a { depth += 1; if depth > MAX_NESTING_DEPTH { fail .FileTooLarge }; i += 2 }
+        else if b == 0x2a && nb == 0x2f { depth -= 1; i += 2 }
+        else { i += 1 }
+    }
+    ScanStep { next: i, newlines: newlines }
+}
+
+priv fn skip_string(s: str, start: u64) -> ScanStep fails { sightline.model.GraphError } {
+    let i = start + 1; let newlines: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x5c {
+            if i + 1 < s.len() && s.byte(i + 1) == 0x0a { newlines += 1 }
+            i += if i + 1 < s.len() { 2 } else { 1 }
+        } else if b == 0x0a { newlines += 1; i += 1 }
+        else if b == 0x24 && i + 1 < s.len() && s.byte(i + 1) == 0x7b {
+            let sub = skip_interp(s, i + 2, 1)?; i = sub.next; newlines += sub.newlines
+        } else if b == 0x22 { return ScanStep { next: i + 1, newlines: newlines } }
+        else { i += 1 }
+    }
+    ScanStep { next: i, newlines: newlines }
+}
+
+priv fn skip_interp(s: str, start: u64, base_depth: u64) -> ScanStep fails { sightline.model.GraphError } {
+    if base_depth > MAX_NESTING_DEPTH { fail .FileTooLarge }
+    let i = start; let depth: u64 = 1; let newlines: u64 = 0
+    while i < s.len() && depth > 0 {
+        let b = s.byte(i)
+        if b == 0x0a { newlines += 1; i += 1 }
+        else if b == 0x7b { depth += 1; if base_depth + depth > MAX_NESTING_DEPTH { fail .FileTooLarge }; i += 1 }
+        else if b == 0x7d { depth -= 1; i += 1 }
+        else if b == 0x22 { let sub = skip_string(s, i)?; i = sub.next; newlines += sub.newlines }
+        else if b == 0x27 { let sub = skip_char(s, i); i = sub.next; newlines += sub.newlines }
+        else { i += 1 }
+    }
+    ScanStep { next: i, newlines: newlines }
+}
+
+priv fn skip_char(s: str, start: u64) -> ScanStep {
+    let i = start + 1; let newlines: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x5c && i + 1 < s.len() { if s.byte(i + 1) == 0x0a { newlines += 1 }; i += 2 }
+        else if b == 0x0a { newlines += 1; i += 1 }
+        else if b == 0x27 { return ScanStep { next: i + 1, newlines: newlines } }
+        else if i - start > 12 { return ScanStep { next: start + 1, newlines: 0 } }
+        else { i += 1 }
+    }
+    ScanStep { next: i, newlines: newlines }
+}
+
+@overflow(wrap)
+priv fn fnv1a_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
+    let hex = "0123456789abcdef"
+    let out = ""
+    for shift in 0..16u64 { let nib = (h >> ((15u64 - shift) * 4u64)) & 0xfu64; out = "${out}${hex[nib..nib + 1]}" }
+    out
+}
+
+priv fn count_lines(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let lines: u64 = 1
+    for i in 0..s.len() { if s.byte(i) == 0x0a { lines += 1 } }
+    if s.byte(s.len() - 1) == 0x0a { lines - 1 } else { lines }
+}
+
+priv fn tok_text(st: ParserState, idx: u64) -> str { let t = st.tokens[idx]; st.source[t.start..t.end].clone() }
+priv fn is_tok(st: ParserState, idx: u64, end: u64, kind: TokenKind, text: str) -> bool { idx < end && st.tokens[idx].kind == kind && st.source[st.tokens[idx].start..st.tokens[idx].end] == text }
+
+priv fn sanitise_text(raw: str, max_bytes: u64, allow_nl: bool) -> str {
+    let out = std.bytes.Bytes.new(); let prev_space = false
+    let limit = if raw.len() > max_bytes { raw.floor_char_boundary(max_bytes) } else { raw.len() }
+    for i in 0..limit {
+        let b = raw.byte(i)
+        if b == 0x0a && allow_nl { out.push_byte(0x0a); prev_space = false }
+        else if b == 0x20 || b == 0x09 || b == 0x0d || b == 0x0a || b < 0x20 || b == 0x7f {
+            if !prev_space && !out.is_empty() { out.push_byte(0x20); prev_space = true }
+        } else { out.push_byte(b); prev_space = false }
+    }
+    (out.to_str() catch { _ => "" }).trim()
+}
+
+priv fn slice_header(st: ParserState, lo_idx: u64, hi_idx: u64, max_bytes: u64) -> str {
+    if lo_idx >= hi_idx || lo_idx >= st.tokens.len() { return "" }
+    sanitise_text(st.source[st.tokens[lo_idx].start..st.tokens[hi_idx - 1].end], max_bytes, false)
+}
+
+priv fn find_matching(st: ParserState, open_idx: u64, end: u64, open_ch: str, close_ch: str) -> u64 fails { sightline.model.GraphError } {
+    let depth: u64 = 0; let i = open_idx; let is_gen = open_ch == "<"; let line = st.tokens[open_idx].line
+    let limit = if is_gen && end - open_idx > MAX_GENERIC_SCAN { open_idx + MAX_GENERIC_SCAN } else { end }
+    while i < limit {
+        if is_gen && (st.tokens[i].line != line || is_tok(st, i, end, .Punct, ";") || is_tok(st, i, end, .Punct, "{") || is_tok(st, i, end, .Punct, "}")) { return end }
+        if is_tok(st, i, end, .Punct, open_ch) { depth += 1; if depth > MAX_NESTING_DEPTH { fail .FileTooLarge } }
+        else if is_tok(st, i, end, .Punct, close_ch) { depth -= 1; if depth == 0 { return i } }
+        i += 1
+    }
+    end
+}
+
+priv fn skip_dotted(st: ParserState, start: u64, end: u64) -> u64 {
+    if start >= end || st.tokens[start].kind != .Ident { return start }
+    let i = start + 1
+    while i + 1 < end && is_tok(st, i, end, .Punct, ".") && st.tokens[i + 1].kind == .Ident { i += 2 }
+    i
+}
+
+priv fn parse_effect_list(st: ParserState, open_idx: u64, close_idx: u64) -> Vec<str> {
+    let out: Vec<str> = []; let cur = ""
+    for i in (open_idx + 1)..close_idx {
+        if st.tokens[i].kind == .DocComment { continue }
+        if is_tok(st, i, close_idx, .Punct, ",") {
+            let clean = sanitise_text(cur, sightline.model.MAX_NAME_BYTES, false)
+            if !clean.is_empty() && out.len() < sightline.model.MAX_EFFECTS_PER_SYMBOL { out.push(clean) }
+            cur = ""
+        } else { cur = "${cur}${tok_text(st, i)}" }
+    }
+    let clean = sanitise_text(cur, sightline.model.MAX_NAME_BYTES, false)
+    if !clean.is_empty() && out.len() < sightline.model.MAX_EFFECTS_PER_SYMBOL { out.push(clean) }
+    out
+}
+
+priv fn skip_balanced_at(st: ParserState, i: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    if is_tok(st, i, end, .Punct, "{") { return find_matching(st, i, end, "{", "}")? + 1 }
+    if is_tok(st, i, end, .Punct, "(") { return find_matching(st, i, end, "(", ")")? + 1 }
+    if is_tok(st, i, end, .Punct, "[") { return find_matching(st, i, end, "[", "]")? + 1 }
+    i
+}
+
+priv fn parse_fields(st: ParserState, open_idx: u64, close_idx: u64, is_enum: bool) -> Vec<str> fails { sightline.model.GraphError } {
+    let out: Vec<str> = []; let i = open_idx + 1
+    while i < close_idx && out.len() < sightline.model.MAX_FIELDS_PER_SYMBOL {
+        if st.tokens[i].kind == .DocComment || is_tok(st, i, close_idx, .Punct, ",") || is_tok(st, i, close_idx, .Punct, ";") { i += 1; continue }
+        i = read_one_field(st, i, close_idx, is_enum, mut out)?
+    }
+    out
+}
+
+priv fn read_one_field(st: ParserState, start: u64, end: u64, is_enum: bool, mut out: Vec<str>) -> u64 fails { sightline.model.GraphError } {
+    let i = start; let line = st.tokens[start].line
+    if is_enum && st.tokens[i].kind == .Ident { out.push(sanitise_text(tok_text(st, i), sightline.model.MAX_SIG_BYTES, false)); i += 1 }
+    while i < end && !is_tok(st, i, end, .Punct, ",") && st.tokens[i].line == line {
+        if !is_enum && is_tok(st, i, end, .Punct, ";") { break }
+        let jumped = skip_balanced_at(st, i, end)?
+        if jumped > i { i = jumped; if is_enum { break }; continue }
+        i += 1
+    }
+    if !is_enum { let txt = slice_header(st, start, i, sightline.model.MAX_SIG_BYTES); if !txt.is_empty() { out.push(txt) } }
+    i
+}
+
+priv fn take_doc(mut st: ParserState) -> str {
+    if st.doc_lines.is_empty() { return "" }
+    let joined = std.text.join(st.doc_lines, "\n"); st.doc_lines = []
+    sanitise_text(joined, sightline.model.MAX_DOC_BYTES, true)
+}
+priv fn take_vis(mut st: ParserState, fallback: sightline.model.Visibility) -> sightline.model.Visibility {
+    let v = if st.has_vis { st.pending_vis } else { fallback }; st.has_vis = false; st.pending_vis = .Internal; v
+}
+
+priv fn push_symbol(
+    mut st: ParserState, name: str, kind: sightline.model.SymbolKind, vis: sightline.model.Visibility,
+    start_line: u64, end_line: u64, sig: str, needs: Vec<str>, fails: Vec<str>, fields: Vec<str>, bstart: u64, bend: u64,
+) -> sightline.model.SymbolId fails { sightline.model.GraphError } {
+    if st.symbols.len() >= sightline.model.MAX_SYMBOLS_PER_FILE { fail .TooManySymbols }
+    let clean = sanitise_text(name, sightline.model.MAX_NAME_BYTES, false)
+    if clean.is_empty() { fail .EmptyValue }
+    let qname = sanitise_text(if kind == .Module || st.ns.is_empty() { clean.clone() } else { "${st.ns}.${clean}" }, sightline.model.MAX_ID_BYTES, false)
+    let id = sightline.model.SymbolId.for_symbol(.Blood, st.path, clean, start_line)?
+    let occ: u64 = 1
+    while st.used_ids.contains(id.value) { occ += 1; id = sightline.model.SymbolId.for_symbol(.Blood, st.path, "${clean}#${occ}", start_line)? }
+    st.used_ids.push(id.value.clone())
+    let doc = take_doc(mut st)
+    let bhash = if bstart < bend && bend <= st.tokens.len() { fnv1a_hex(st.source[st.tokens[bstart].start..st.tokens[bend - 1].end]) } else { fnv1a_hex(sig) }
+    let safe_end = if end_line < start_line { start_line } else { end_line }
+    st.symbols.push(sightline.model.SymbolNode {
+        id: id.clone(), name: clean, qualified_name: qname, kind: kind, visibility: vis, language: .Blood,
+        path: st.path.clone(), start_line: start_line, end_line: safe_end, signature: sig.clone(),
+        effects: sightline.model.EffectSet.new(needs, fails)?, fields: fields.clone(), doc: doc, body_hash: bhash,
+    })
+    id
+}
+
+priv fn parse_stream(mut st: ParserState, start: u64, end: u64, in_impl: bool) fails { sightline.model.GraphError } {
+    let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if t.kind == .DocComment { st.doc_lines.push(sanitise_text(st.source[t.start..t.end], sightline.model.MAX_DOC_BYTES, false)); i += 1; continue }
+        if is_tok(st, i, end, .Punct, "@") { i = skip_attr(st, i, end)?; continue }
+        if t.kind == .Ident { i = dispatch_ident(mut st, i, end, in_impl)?; continue }
+        st.has_vis = false; st.doc_lines = []
+        i = if is_tok(st, i, end, .Punct, "{") { let c = find_matching(st, i, end, "{", "}")?; if c < end { c + 1 } else { end } } else { i + 1 }
+    }
+}
+
+priv fn skip_attr(st: ParserState, start: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let i = start + 1
+    if i < end && st.tokens[i].kind == .Ident { i += 1 }
+    if i < end && is_tok(st, i, end, .Punct, "(") { return find_matching(st, i, end, "(", ")")? + 1 }
+    i
+}
+
+priv fn dispatch_ident(mut st: ParserState, i: u64, end: u64, in_impl: bool) -> u64 fails { sightline.model.GraphError } {
+    match st.source[st.tokens[i].start..st.tokens[i].end].clone() {
+        "pub" => { st.pending_vis = .Public; st.has_vis = true; i + 1 },
+        "priv" => { st.pending_vis = .Private; st.has_vis = true; i + 1 },
+        "extern" => i + 1,
+        "namespace" => parse_namespace(mut st, i, end)?,
+        "import" | "use" => parse_import(mut st, i, end)?,
+        "fn" => parse_fn(mut st, i, end, in_impl)?,
+        "test" => parse_test(mut st, i, end)?,
+        "struct" => parse_type_block(mut st, i, end, .Struct, false)?,
+        "enum" => parse_type_block(mut st, i, end, .Enum, true)?,
+        "trait" => parse_type_block(mut st, i, end, .Trait, false)?,
+        "service" => parse_type_block(mut st, i, end, .Service, false)?,
+        "impl" => parse_impl(mut st, i, end)?,
+        "type" => parse_simple_decl(mut st, i, end, .TypeAlias)?,
+        "const" => parse_simple_decl(mut st, i, end, .Const)?,
+        _ => { st.has_vis = false; st.doc_lines = []; i + 1 },
+    }
+}
+
+priv fn parse_namespace(mut st: ParserState, kw_idx: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let line = st.tokens[kw_idx].line
+    let name_end = skip_dotted(st, kw_idx + 1, end)
+    if name_end > kw_idx + 1 {
+        let ns = slice_header(st, kw_idx + 1, name_end, sightline.model.MAX_NAME_BYTES)
+        st.ns = ns.clone(); let _ = take_vis(mut st, .Public)
+        let _ = push_symbol(mut st, ns, .Module, .Public, line, line, "namespace ${ns}", [], [], [], kw_idx, name_end)?
+    }
+    name_end
+}
+
+priv fn parse_import(mut st: ParserState, kw_idx: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    if st.imports.len() >= sightline.model.MAX_IMPORTS_PER_FILE { fail .TooManyImports }
+    let line = st.tokens[kw_idx].line; let i = kw_idx + 1
+    let is_rel = is_tok(st, i, end, .Punct, "."); let tstart = i; if is_rel { i += 1 }
+    let tend = skip_dotted(st, i, end)
+    let target = if tend > tstart { slice_header(st, tstart, tend, sightline.model.MAX_PATH_BYTES) } else { "" }
+    if target.starts_with("self.") || target.starts_with("super.") { is_rel = true }
+    let alias = ""; let next = tend
+    if is_tok(st, next, end, .Ident, "as") && next + 1 < end && st.tokens[next + 1].kind == .Ident { alias = tok_text(st, next + 1); next += 2 }
+    let _ = take_vis(mut st, .Internal); st.doc_lines = []
+    if !target.is_empty() { st.imports.push(sightline.model.ImportEdge.new(st.path, target, alias, line, is_rel)?) }
+    next
+}
+
+priv fn scan_effects_and_body(st: ParserState, start: u64, end: u64, hdr_line: u64) -> EffectScan fails { sightline.model.GraphError } {
+    let i = start; let needs: Vec<str> = []; let fails: Vec<str> = []; let last_hdr = i
+    while i < end {
+        let is_needs = is_tok(st, i, end, .Ident, "needs"); let is_fails = is_tok(st, i, end, .Ident, "fails")
+        if (is_needs || is_fails || is_tok(st, i, end, .Ident, "ensures") || is_tok(st, i, end, .Ident, "requires")) && is_tok(st, i + 1, end, .Punct, "{") {
+            let close = find_matching(st, i + 1, end, "{", "}")?
+            if is_needs { needs = parse_effect_list(st, i + 1, close) }
+            else if is_fails { fails = parse_effect_list(st, i + 1, close) }
+            i = if close < end { close + 1 } else { end }; last_hdr = i; continue
+        }
+        if is_tok(st, i, end, .Punct, "{") {
+            return EffectScan { hdr_end: i, body_open: i, body_close: find_matching(st, i, end, "{", "}")?, has_body: true, needs: needs, fails: fails }
+        }
+        if is_tok(st, i, end, .Punct, "(") || is_tok(st, i, end, .Punct, "[") { i = skip_balanced_at(st, i, end)?; last_hdr = i; continue }
+        if st.tokens[i].line > hdr_line && !is_tok(st, i, end, .Punct, ",") && !is_tok(st, i, end, .Punct, "-") { break }
+        i += 1; last_hdr = i
+    }
+    EffectScan { hdr_end: last_hdr, body_open: last_hdr, body_close: last_hdr, has_body: false, needs: needs, fails: fails }
+}
+
+priv fn commit_callable(
+    mut st: ParserState, name: str, kind: sightline.model.SymbolKind, vis: sightline.model.Visibility,
+    kw_idx: u64, scan_start: u64, hdr_line: u64, end: u64,
+) -> u64 fails { sightline.model.GraphError } {
+    let scan = scan_effects_and_body(st, scan_start, end, hdr_line)?
+    let end_line = if scan.has_body && scan.body_close < end { st.tokens[scan.body_close].line } else { st.tokens[scan.hdr_end - 1].line }
+    let bstart = if scan.has_body { scan.body_open } else { kw_idx }
+    let bend = if scan.has_body && scan.body_close < end { scan.body_close + 1 } else { scan.hdr_end }
+    let sym_id = push_symbol(mut st, name, kind, vis, st.tokens[kw_idx].line, end_line, slice_header(st, kw_idx, scan.hdr_end, sightline.model.MAX_SIG_BYTES), scan.needs, scan.fails, [], bstart, bend)?
+    if scan.has_body { scan_calls(mut st, sym_id, scan.body_open + 1, scan.body_close)?; return if scan.body_close < end { scan.body_close + 1 } else { end } }
+    scan.hdr_end
+}
+
+priv fn parse_fn(mut st: ParserState, kw_idx: u64, end: u64, in_impl: bool) -> u64 fails { sightline.model.GraphError } {
+    let name_end = skip_dotted(st, kw_idx + 1, end)
+    if name_end == kw_idx + 1 { return kw_idx + 1 }
+    let raw_name = slice_header(st, kw_idx + 1, name_end, sightline.model.MAX_NAME_BYTES)
+    let kind: sightline.model.SymbolKind = if in_impl || raw_name.contains(".") { .Method } else { .Function }
+    let i = name_end
+    if is_tok(st, i, end, .Punct, "<") { let gt = find_matching(st, i, end, "<", ">")?; if gt < end { i = gt + 1 } }
+    if is_tok(st, i, end, .Punct, "(") { i = find_matching(st, i, end, "(", ")")? + 1 }
+    let vis = take_vis(mut st, .Internal)
+    commit_callable(mut st, raw_name, kind, vis, kw_idx, i, if i > 0 { st.tokens[i - 1].line } else { st.tokens[kw_idx].line }, end)?
+}
+
+priv fn parse_test(mut st: ParserState, kw_idx: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    if kw_idx + 1 >= end || st.tokens[kw_idx + 1].kind != .Str { return kw_idx + 1 }
+    let raw = tok_text(st, kw_idx + 1)
+    let _ = take_vis(mut st, .Private)
+    commit_callable(mut st, if raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "test" }, .Test, .Private, kw_idx, kw_idx + 2, st.tokens[kw_idx].line, end)?
+}
+
+priv fn parse_type_block(mut st: ParserState, kw_idx: u64, end: u64, kind: sightline.model.SymbolKind, is_enum: bool) -> u64 fails { sightline.model.GraphError } {
+    if kw_idx + 1 >= end || st.tokens[kw_idx + 1].kind != .Ident { return kw_idx + 1 }
+    let start_line = st.tokens[kw_idx].line; let i = kw_idx + 2
+    while i < end && !is_tok(st, i, end, .Punct, "{") && st.tokens[i].line == start_line { i += 1 }
+    let has_body = is_tok(st, i, end, .Punct, "{")
+    let close = if has_body { find_matching(st, i, end, "{", "}")? } else { i }
+    let fields = if has_body && (kind == .Struct || kind == .Enum) { parse_fields(st, i, close, is_enum)? } else { [] }
+    let vis = take_vis(mut st, .Internal)
+    let bend = if has_body && close < end { close + 1 } else { i }
+    let _ = push_symbol(mut st, tok_text(st, kw_idx + 1), kind, vis, start_line, if has_body && close < end { st.tokens[close].line } else { start_line }, slice_header(st, kw_idx, i, sightline.model.MAX_SIG_BYTES), [], [], fields, i, bend)?
+    bend
+}
+
+priv fn parse_impl(mut st: ParserState, kw_idx: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let start_line = st.tokens[kw_idx].line; let i = kw_idx + 1
+    while i < end && !is_tok(st, i, end, .Punct, "{") && st.tokens[i].line == start_line { i += 1 }
+    let has_body = is_tok(st, i, end, .Punct, "{")
+    let close = if has_body { find_matching(st, i, end, "{", "}")? } else { i }
+    let name = slice_header(st, kw_idx + 1, i, sightline.model.MAX_NAME_BYTES); let vis = take_vis(mut st, .Internal)
+    let bend = if has_body && close < end { close + 1 } else { i }
+    if !name.is_empty() { let _ = push_symbol(mut st, name, .Impl, vis, start_line, if has_body && close < end { st.tokens[close].line } else { start_line }, slice_header(st, kw_idx, i, sightline.model.MAX_SIG_BYTES), [], [], [], i, bend)? }
+    if has_body { parse_stream(mut st, i + 1, close, true)? }
+    bend
+}
+
+priv fn parse_simple_decl(mut st: ParserState, kw_idx: u64, end: u64, kind: sightline.model.SymbolKind) -> u64 fails { sightline.model.GraphError } {
+    if kw_idx + 1 >= end || st.tokens[kw_idx + 1].kind != .Ident { return kw_idx + 1 }
+    let start_line = st.tokens[kw_idx].line; let i = kw_idx + 2
+    while i < end && st.tokens[i].line == start_line { i += 1 }
+    let vis = take_vis(mut st, .Internal)
+    let _ = push_symbol(mut st, tok_text(st, kw_idx + 1), kind, vis, start_line, start_line, slice_header(st, kw_idx, i, sightline.model.MAX_SIG_BYTES), [], [], [], kw_idx, i)?
+    i
+}
+
+priv fn is_non_call_kw(name: str) -> bool {
+    match name {
+        "if" | "else" | "match" | "for" | "while" | "loop" | "return" | "break" | "continue" | "let" | "fn" | "struct" | "enum" | "trait" | "service" | "impl" | "type" | "const" | "test" | "namespace" | "pub" | "priv" | "needs" | "fails" | "requires" | "ensures" | "provide" | "try" | "catch" | "fail" | "move" | "mut" | "view" | "extern" | "import" | "use" | "as" | "in" | "where" | "true" | "false" | "Self" => true,
+        _ => false,
+    }
+}
+
+priv fn scan_calls(mut st: ParserState, caller: sightline.model.SymbolId, start: u64, end: u64) fails { sightline.model.GraphError } {
+    let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if t.kind != .Ident || (i > start && is_tok(st, i - 1, end, .Punct, ".")) { i += 1; continue }
+        let chain_end = skip_dotted(st, i, end); let after = chain_end
+        if is_tok(st, after, end, .Punct, "<") { let gt = find_matching(st, after, end, "<", ">")?; if gt < end && is_tok(st, gt + 1, end, .Punct, "(") { after = gt + 1 } }
+        if is_tok(st, after, end, .Punct, "(") {
+            let callee = slice_header(st, i, chain_end, sightline.model.MAX_ID_BYTES)
+            if !callee.is_empty() && !is_non_call_kw(callee) {
+                if st.calls.len() >= sightline.model.MAX_CALLS_PER_FILE { fail .TooManyCalls }
+                st.calls.push(sightline.model.CallEdge.new(caller, callee, .None, t.line, false)?)
+            }
+            i = after + 1; continue
+        }
+        i = chain_end
+    }
+}
+
+priv fn resolve_local_calls(mut st: ParserState) {
+    for i in 0..st.calls.len() {
+        let name = st.calls[i].callee_name; let matched: Option<sightline.model.SymbolId> = .None; let count: u64 = 0
+        for j in 0..st.symbols.len() {
+            let sym = st.symbols[j]
+            if sym.name == name || sym.qualified_name == name { matched = .Some(sym.id.clone()); count += 1 }
+        }
+        if count == 1 {
+            let old = st.calls[i]
+            st.calls[i] = sightline.model.CallEdge { caller: old.caller.clone(), callee_name: old.callee_name.clone(), callee_id: matched, line: old.line, is_dynamic: old.is_dynamic }
+        }
+    }
+}
