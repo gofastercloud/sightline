@@ -1,0 +1,390 @@
+/// First-class, optional, bounded Telltale metrics emitter over `0700` Unix domain sockets.
+///
+/// Emits Sightline metrics under the `sightline_*` namespace to `POST /v1/ingest`,
+/// degrading silently to a zero-overhead no-op whenever Telltale is disabled, absent,
+/// misconfigured, insecure, or unreachable.
+namespace sightline.telemetry
+
+/// Environment variable overriding the default Telltale UDS socket path.
+pub const TELLTALE_ENV_VAR: str = "TELLTALE_UDS"
+/// CLI flag overriding the Telltale UDS socket path.
+pub const TELLTALE_FLAG_UDS: str = "--telltale-uds"
+/// CLI flag disabling Telltale emission completely.
+pub const TELLTALE_FLAG_DISABLE: str = "--no-telltale"
+/// Default socket filename looked up under `XDG_RUNTIME_DIR`.
+pub const DEFAULT_SOCKET_NAME: str = "telltale.sock"
+/// Canonical HTTP ingest endpoint path.
+pub const INGEST_PATH: str = "/v1/ingest"
+/// Required prefix for all Sightline telemetry metric names.
+pub const METRIC_NAMESPACE: str = "sightline_"
+
+/// Canonical Sightline metric names.
+pub const METRIC_INDEX_MS: str = "sightline_index_ms"
+pub const METRIC_FILES_INDEXED: str = "sightline_files_indexed"
+pub const METRIC_SYMBOLS_TOTAL: str = "sightline_symbols_total"
+pub const METRIC_CAPSULE_BYTES: str = "sightline_capsule_bytes"
+pub const METRIC_CONTRACT_MS: str = "sightline_contract_ms"
+pub const METRIC_CONTRACT_VIOLATIONS_TOTAL: str = "sightline_contract_violations_total"
+
+/// Bounded operational limits for safe, non-blocking emission.
+pub const DEFAULT_TIMEOUT_MS: u64 = 100
+pub const MAX_TIMEOUT_MS: u64 = 5000
+/// Safe upper bound fitting POSIX `sockaddr_un.sun_path` across macOS (104) and Linux (108).
+pub const MAX_SOCKET_PATH_BYTES: u64 = 104
+pub const MAX_PAYLOAD_BYTES: u64 = 65536
+pub const MAX_REQUEST_BYTES: u64 = 66560
+pub const MAX_METRICS_PER_BATCH: u64 = 64
+pub const MAX_METRIC_NAME_BYTES: u64 = 96
+pub const MAX_LABEL_BYTES: u64 = 128
+pub const MAX_LABELS_PER_METRIC: u64 = 8
+
+/// Metric aggregation kind emitted in Telltale JSON payloads.
+@derive(Copy, Eq, Show)
+pub enum MetricKind { Counter, Gauge, HistogramMs }
+
+/// Canonical lowercase wire representation of a metric kind.
+pub fn MetricKind.as_str(kind: MetricKind) -> str {
+    match kind { .Counter => "counter", .Gauge => "gauge", .HistogramMs => "histogram_ms" }
+}
+
+/// Key-value label attached to a metric sample.
+@derive(Eq, Show)
+pub struct MetricLabel {
+    pub name: str
+    pub value: str
+}
+
+/// Single validated metric observation under the `sightline_*` namespace.
+@derive(Eq, Show)
+pub struct MetricSample {
+    pub name: str
+    pub kind: MetricKind
+    pub value: u64
+    pub timestamp_ms: u64
+    pub labels: Vec<MetricLabel>
+}
+
+/// Constructs a validated metric sample; returns `None` if name fails namespace or character rules.
+pub fn MetricSample.new(name: str, kind: MetricKind, value: u64, timestamp_ms: u64) -> Option<MetricSample> {
+    if !is_valid_metric_name(name) { return .None }
+    .Some(MetricSample { name: name.clone(), kind, value, timestamp_ms, labels: [] })
+}
+
+/// Appends a validated label to the sample, silently dropping invalid or excess labels.
+pub fn MetricSample.with_label(move sample: MetricSample, name: str, value: str) -> MetricSample {
+    let out = sample
+    if out.labels.len() >= MAX_LABELS_PER_METRIC { return out }
+    if !is_valid_label_name(name) || !is_valid_label_value(value) { return out }
+    out.labels.push(MetricLabel { name: name.clone(), value: value.clone() })
+    out
+}
+
+/// Canonical sample builders for Sightline's six core telemetry metrics.
+pub fn metric_index_ms(ms: u64, ts_ms: u64) -> MetricSample {
+    MetricSample { name: METRIC_INDEX_MS, kind: .HistogramMs, value: ms, timestamp_ms: ts_ms, labels: [] }
+}
+pub fn metric_files_indexed(count: u64, ts_ms: u64) -> MetricSample {
+    MetricSample { name: METRIC_FILES_INDEXED, kind: .Gauge, value: count, timestamp_ms: ts_ms, labels: [] }
+}
+pub fn metric_symbols_total(count: u64, ts_ms: u64) -> MetricSample {
+    MetricSample { name: METRIC_SYMBOLS_TOTAL, kind: .Gauge, value: count, timestamp_ms: ts_ms, labels: [] }
+}
+pub fn metric_capsule_bytes(bytes: u64, ts_ms: u64) -> MetricSample {
+    MetricSample { name: METRIC_CAPSULE_BYTES, kind: .HistogramMs, value: bytes, timestamp_ms: ts_ms, labels: [] }
+}
+pub fn metric_contract_ms(ms: u64, ts_ms: u64) -> MetricSample {
+    MetricSample { name: METRIC_CONTRACT_MS, kind: .HistogramMs, value: ms, timestamp_ms: ts_ms, labels: [] }
+}
+pub fn metric_contract_violations_total(count: u64, ts_ms: u64) -> MetricSample {
+    MetricSample { name: METRIC_CONTRACT_VIOLATIONS_TOTAL, kind: .Counter, value: count, timestamp_ms: ts_ms, labels: [] }
+}
+
+/// Runtime configuration controlling optional Telltale telemetry delivery.
+@derive(Eq, Show)
+pub struct TelltaleConfig {
+    pub enabled: bool
+    pub socket_path: str
+    pub timeout_ms: u64
+    pub max_payload_bytes: u64
+    pub require_mode_0700: bool
+}
+
+/// Returns a disabled configuration that turns every emit call into a silent no-op.
+pub fn TelltaleConfig.disabled() -> TelltaleConfig {
+    TelltaleConfig { enabled: false, socket_path: "", timeout_ms: DEFAULT_TIMEOUT_MS, max_payload_bytes: MAX_PAYLOAD_BYTES, require_mode_0700: true }
+}
+
+/// Builds a bounded configuration from a socket path and timeout.
+/// Empty or invalid paths automatically disable telemetry.
+pub fn TelltaleConfig.new(socket_path: str, timeout_ms: u64) -> TelltaleConfig {
+    if !validate_socket_path(socket_path) { return TelltaleConfig.disabled() }
+    TelltaleConfig {
+        enabled: true,
+        socket_path: socket_path.clone(),
+        timeout_ms: clamp_timeout_ms(timeout_ms),
+        max_payload_bytes: MAX_PAYLOAD_BYTES,
+        require_mode_0700: true,
+    }
+}
+
+/// Resolves telemetry configuration from CLI flags and environment variables.
+///
+/// Precedence: `--no-telltale` > `--telltale-uds` > `TELLTALE_UDS` > `$XDG_RUNTIME_DIR/telltale.sock`.
+/// Parsing stops at `--`. Never falls back to a relative cwd socket path.
+pub fn resolve_config(args: [str]) -> TelltaleConfig needs { std.sys.Env } {
+    let flag_path: str = ""
+    let has_flag = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" { break }
+        if arg == TELLTALE_FLAG_DISABLE { return TelltaleConfig.disabled() }
+        if arg == TELLTALE_FLAG_UDS {
+            has_flag = true
+            if i + 1 < args.len() {
+                flag_path = args[i + 1].clone()
+                i += 1
+            } else {
+                flag_path = ""
+            }
+        } else if arg.starts_with("${TELLTALE_FLAG_UDS}=") {
+            has_flag = true
+            let prefix_len = TELLTALE_FLAG_UDS.len() + 1
+            flag_path = arg[prefix_len..arg.len()].clone()
+        }
+        i += 1
+    }
+    if has_flag { return TelltaleConfig.new(flag_path, DEFAULT_TIMEOUT_MS) }
+    match std.sys.Env.var_non_empty(TELLTALE_ENV_VAR) {
+        .Some(p) => return TelltaleConfig.new(p, DEFAULT_TIMEOUT_MS),
+        .None => {},
+    }
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(dir) => {
+            if dir.starts_with("/") && !dir.contains("..") {
+                let candidate = if dir.ends_with("/") { "${dir}${DEFAULT_SOCKET_NAME}" } else { "${dir}/${DEFAULT_SOCKET_NAME}" }
+                return TelltaleConfig.new(candidate, DEFAULT_TIMEOUT_MS)
+            }
+            TelltaleConfig.disabled()
+        },
+        .None => TelltaleConfig.disabled(),
+    }
+}
+
+/// Outcome returned by bounded emit helpers (ignored by fire-and-forget callers).
+@derive(Copy, Eq, Show)
+pub enum EmitOutcome {
+    Sent, Disabled, NoValidMetrics, InvalidPath, InsecureEndpoint
+    PayloadTooLarge, TimedOut, TransportUnavailable, Rejected
+}
+
+/// Transport seam isolating actual UDS delivery from framing and policy logic.
+///
+/// Blood `0.0.25` `std.sys.Unix` exposes only a blocking `connect(path)` without a
+/// non-blocking `connect_start` or writability deadline check. Because calling blocking
+/// `Unix.connect` can hang indefinitely on a full listener backlog, production callers
+/// must keep socket transport behind this seam and enforce `timeout_ms` strictly.
+pub trait TelltaleTransport {
+    fn send_frame(mut transport: Self, socket_path: str, request: [u8], timeout_ms: u64) -> EmitOutcome
+}
+
+/// Default fail-closed UDS transport stub for Blood `0.0.25`.
+///
+/// Performs a single-try bounded validation check and returns `TransportUnavailable`
+/// instead of calling blocking `std.sys.Unix.connect`. Replace with a non-blocking
+/// `O_NONBLOCK` + writability-deadline implementation once stdlib adds non-blocking UDS.
+@derive(Copy, Eq, Show)
+pub struct BoundedUnixTransport {}
+
+impl TelltaleTransport for BoundedUnixTransport {
+    fn send_frame(mut transport: BoundedUnixTransport, socket_path: str, request: [u8], timeout_ms: u64) -> EmitOutcome {
+        let _ = transport
+        if !validate_socket_path(socket_path) { return .InvalidPath }
+        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS { return .TimedOut }
+        if request.len() == 0 || request.len() > MAX_REQUEST_BYTES { return .PayloadTooLarge }
+        // Intentionally avoids blocking `std.sys.Unix.connect` (unavailable non-blocking in 0.0.25).
+        .TransportUnavailable
+    }
+}
+
+/// Validates that a timeout is clamped into `1..=MAX_TIMEOUT_MS` (`0` maps to default).
+pub fn clamp_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 { return DEFAULT_TIMEOUT_MS }
+    if timeout_ms > MAX_TIMEOUT_MS { return MAX_TIMEOUT_MS }
+    timeout_ms
+}
+
+/// Returns true when raw POSIX mode bits denote exact `0700` owner-only permissions.
+pub fn is_mode_0700(mode: u16) -> bool {
+    mode != 0u16 && (mode & 0o777u16) == 0o700u16
+}
+
+/// Validates an absolute UDS path against length, control-char, and traversal bounds.
+pub fn validate_socket_path(path: str) -> bool {
+    if path.len() == 0 || path.len() > MAX_SOCKET_PATH_BYTES { return false }
+    if !path.starts_with("/") || path.ends_with("/") { return false }
+    if has_control_or_nul(path) { return false }
+    !has_parent_traversal(path)
+}
+
+/// Verifies the socket exists as a non-symlink socket entry inside a non-symlink `0700` directory.
+/// Fails closed on any missing path, symlink, unexpected file kind, or I/O error.
+pub fn check_uds_parent_0700(socket_path: str) -> bool needs { std.sys.Fs } {
+    if !validate_socket_path(socket_path) { return false }
+    let parent = std.path.parent_in(.Posix, socket_path) catch { _ => return false }
+    let p_stat = std.sys.Fs.lstat(parent) catch { _ => return false }
+    if p_stat.kind != .Dir || !is_mode_0700(p_stat.mode) { return false }
+    let s_stat = std.sys.Fs.lstat(socket_path) catch { _ => return false }
+    s_stat.kind == .Other
+}
+
+/// Serialises up to `MAX_METRICS_PER_BATCH` valid `sightline_*` samples to compact JSON.
+/// Returns `None` if zero valid samples exist or if the result exceeds `max_bytes`.
+pub fn serialise_metrics_json(samples: [MetricSample], max_bytes: u64) -> Option<str> {
+    let limit = if max_bytes == 0 || max_bytes > MAX_PAYLOAD_BYTES { MAX_PAYLOAD_BYTES } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let json_opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: false }
+    out.push_str("{\"namespace\":")
+    std.json.push_str_with(mut out, METRIC_NAMESPACE, json_opts)
+    out.push_str(",\"metrics\":[")
+    let emitted: u64 = 0
+    for i in 0..samples.len() {
+        if emitted >= MAX_METRICS_PER_BATCH { break }
+        let s = samples[i]
+        if !is_valid_metric_name(s.name) { continue }
+        if emitted > 0 { out.push_byte(44u8) }
+        serialise_single_sample(mut out, s, json_opts)
+        if out.len() + 2 > limit { return .None }
+        emitted += 1
+    }
+    if emitted == 0 { return .None }
+    out.push_str("]}")
+    if out.len() > limit { return .None }
+    let text = out.to_str() catch { _ => return .None }
+    .Some(text)
+}
+
+/// Frames a JSON payload as a bounded HTTP/1.1 `POST /v1/ingest` request for UDS transport.
+pub fn build_ingest_request(json_body: str, max_request_bytes: u64) -> Option<str> {
+    if json_body.len() == 0 { return .None }
+    let limit = if max_request_bytes == 0 || max_request_bytes > MAX_REQUEST_BYTES { MAX_REQUEST_BYTES } else { max_request_bytes }
+    let out = std.bytes.Bytes.with_capacity(json_body.len() + 160)
+    out.push_str("POST ${INGEST_PATH} HTTP/1.1\r\n")
+    out.push_str("Host: telltale.local\r\n")
+    out.push_str("Content-Type: application/json\r\n")
+    out.push_str("Content-Length: ")
+    out.push_u64(json_body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if out.len() + json_body.len() > limit { return .None }
+    out.push_str(json_body)
+    let text = out.to_str() catch { _ => return .None }
+    .Some(text)
+}
+
+/// Validates, frames, and dispatches metrics through a supplied transport seam.
+pub fn emit_batch<T: TelltaleTransport>(cfg: TelltaleConfig, samples: [MetricSample], mut transport: T) -> EmitOutcome {
+    if !cfg.enabled { return .Disabled }
+    if !validate_socket_path(cfg.socket_path) { return .InvalidPath }
+    if samples.len() == 0 { return .NoValidMetrics }
+    let payload_limit = if cfg.max_payload_bytes == 0 || cfg.max_payload_bytes > MAX_PAYLOAD_BYTES { MAX_PAYLOAD_BYTES } else { cfg.max_payload_bytes }
+    let .Some(body) = serialise_metrics_json(samples, payload_limit) else {
+        if has_any_valid_sample(samples) { return .PayloadTooLarge }
+        return .NoValidMetrics
+    }
+    let .Some(req) = build_ingest_request(body, MAX_REQUEST_BYTES) else { return .PayloadTooLarge }
+    let raw: [u8] = req
+    transport.send_frame(cfg.socket_path, raw, clamp_timeout_ms(cfg.timeout_ms))
+}
+
+/// Like `emit_batch`, but enforces `0700` parent directory and non-symlink socket checks first.
+pub fn emit_batch_checked<T: TelltaleTransport>(cfg: TelltaleConfig, samples: [MetricSample], mut transport: T) -> EmitOutcome needs { std.sys.Fs } {
+    if !cfg.enabled { return .Disabled }
+    if !validate_socket_path(cfg.socket_path) { return .InvalidPath }
+    if cfg.require_mode_0700 && !check_uds_parent_0700(cfg.socket_path) { return .InsecureEndpoint }
+    emit_batch(cfg, samples, mut transport)
+}
+
+/// Silent fire-and-forget entrypoint using the fail-closed default transport stub.
+/// Guaranteed never to block, panic, or write diagnostics when Telltale is unavailable.
+pub fn emit_sightline_metrics(cfg: TelltaleConfig, samples: [MetricSample]) needs { std.sys.Fs } {
+    let transport = BoundedUnixTransport {}
+    let _ = emit_batch_checked(cfg, samples, mut transport)
+}
+
+fn serialise_single_sample(mut out: std.bytes.Bytes, s: MetricSample, json_opts: std.json.PutStrOptions) {
+    out.push_str("{\"name\":")
+    std.json.push_str_with(mut out, s.name, json_opts)
+    out.push_str(",\"kind\":")
+    std.json.push_str_with(mut out, MetricKind.as_str(s.kind), json_opts)
+    out.push_str(",\"value\":")
+    out.push_u64(s.value)
+    out.push_str(",\"ts_ms\":")
+    out.push_u64(s.timestamp_ms)
+    if s.labels.len() > 0 {
+        out.push_str(",\"labels\":{")
+        let label_count: u64 = 0
+        for j in 0..s.labels.len() {
+            if label_count >= MAX_LABELS_PER_METRIC { break }
+            let lbl = s.labels[j]
+            if !is_valid_label_name(lbl.name) || !is_valid_label_value(lbl.value) { continue }
+            if label_count > 0 { out.push_byte(44u8) }
+            std.json.push_str_with(mut out, lbl.name, json_opts)
+            out.push_byte(58u8)
+            std.json.push_str_with(mut out, lbl.value, json_opts)
+            label_count += 1
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+fn has_any_valid_sample(samples: [MetricSample]) -> bool {
+    for i in 0..samples.len() {
+        if is_valid_metric_name(samples[i].name) { return true }
+    }
+    false
+}
+
+fn is_lower_or_digit_or_underscore(ch: u8) -> bool {
+    (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+}
+
+fn is_valid_metric_name(name: str) -> bool {
+    if !name.starts_with(METRIC_NAMESPACE) { return false }
+    if name.len() <= METRIC_NAMESPACE.len() || name.len() > MAX_METRIC_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        if !is_lower_or_digit_or_underscore(name.byte(i)) { return false }
+    }
+    true
+}
+
+fn is_valid_label_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_LABEL_BYTES { return false }
+    let first = name.byte(0)
+    if !((first >= 97u8 && first <= 122u8) || first == 95u8) { return false }
+    for i in 1..name.len() {
+        if !is_lower_or_digit_or_underscore(name.byte(i)) { return false }
+    }
+    true
+}
+
+fn is_valid_label_value(value: str) -> bool {
+    if value.len() > MAX_LABEL_BYTES { return false }
+    !has_control_or_nul(value)
+}
+
+fn has_control_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 0x20u8 || ch == 0x7fu8 { return true }
+    }
+    false
+}
+
+fn has_parent_traversal(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." { return true }
+    }
+    false
+}

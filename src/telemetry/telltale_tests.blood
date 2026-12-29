@@ -1,0 +1,254 @@
+/// Deterministic unit tests for `sightline.telemetry` Telltale emitter.
+/// Uses mock transports and virtual env/fs layers; zero wall-clock sleeps or live sockets.
+namespace sightline.telemetry
+
+struct MockTransport {
+    calls: u64
+    last_path: str
+    last_request: str
+    last_timeout_ms: u64
+    reply: EmitOutcome
+}
+
+fn mock_with_reply(reply: EmitOutcome) -> MockTransport {
+    MockTransport {
+        calls: 0,
+        last_path: "",
+        last_request: "",
+        last_timeout_ms: 0,
+        reply,
+    }
+}
+
+impl TelltaleTransport for MockTransport {
+    fn send_frame(mut mock: MockTransport, socket_path: str, request: [u8], timeout_ms: u64) -> EmitOutcome {
+        mock.calls += 1
+        mock.last_path = socket_path.clone()
+        mock.last_request = std.text.from_utf8_slice(request) catch { _ => "" }
+        mock.last_timeout_ms = timeout_ms
+        mock.reply
+    }
+}
+
+test "metric constructors enforce sightline namespace and expose six canonical metrics" {
+    let s1 = metric_index_ms(42, 1000)
+    let s2 = metric_files_indexed(12, 1001)
+    let s3 = metric_symbols_total(340, 1002)
+    let s4 = metric_capsule_bytes(1536, 1003)
+    let s5 = metric_contract_ms(9, 1004)
+    let s6 = metric_contract_violations_total(0, 1005)
+    assert(s1.name == "sightline_index_ms" && s1.kind == .HistogramMs && s1.value == 42)
+    assert(s2.name == "sightline_files_indexed" && s2.kind == .Gauge && s2.value == 12)
+    assert(s3.name == "sightline_symbols_total" && s3.kind == .Gauge && s3.value == 340)
+    assert(s4.name == "sightline_capsule_bytes" && s4.kind == .HistogramMs && s4.value == 1536)
+    assert(s5.name == "sightline_contract_ms" && s5.kind == .HistogramMs && s5.value == 9)
+    assert(s6.name == "sightline_contract_violations_total" && s6.kind == .Counter && s6.value == 0)
+
+    assert(MetricSample.new("other_metric", .Counter, 1, 1).is_none())
+    assert(MetricSample.new("sightline_", .Counter, 1, 1).is_none())
+    assert(MetricSample.new("sightline_BadCase", .Counter, 1, 1).is_none())
+    assert(MetricSample.new("sightline_bad-dash", .Counter, 1, 1).is_none())
+
+    let .Some(valid) = MetricSample.new("sightline_custom_1", .Counter, 7, 50) else {
+        assert(false)
+        return
+    }
+    let labelled = valid
+        .with_label("repo", "alpha\"beta\\gamma")
+        .with_label("nl", "line1\nline2")
+        .with_label("BAD", "ignored")
+        .with_label("ok", "ctrl\u{0001}bad")
+    assert(labelled.labels.len() == 1)
+    assert(labelled.labels[0].name == "repo")
+}
+
+test "resolve_config honours precedence flags env and stops at double dash" {
+    let env_map = std.sys.EnvMap.from([
+        ("TELLTALE_UDS", "/run/user/1000/env.sock"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+    ])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        let from_env = resolve_config([])
+        assert(from_env.enabled)
+        assert(from_env.socket_path == "/run/user/1000/env.sock")
+        assert(from_env.timeout_ms == DEFAULT_TIMEOUT_MS)
+
+        let from_flag = resolve_config(["--telltale-uds", "/tmp/flag.sock"])
+        assert(from_flag.enabled)
+        assert(from_flag.socket_path == "/tmp/flag.sock")
+
+        let from_eq = resolve_config(["--telltale-uds=/tmp/eq.sock"])
+        assert(from_eq.enabled)
+        assert(from_eq.socket_path == "/tmp/eq.sock")
+
+        let disabled = resolve_config(["--telltale-uds", "/tmp/flag.sock", "--no-telltale"])
+        assert(!disabled.enabled)
+
+        let after_sep = resolve_config(["--", "--no-telltale", "--telltale-uds", "/tmp/x.sock"])
+        assert(after_sep.enabled)
+        assert(after_sep.socket_path == "/run/user/1000/env.sock")
+
+        let missing_val = resolve_config(["--telltale-uds"])
+        assert(!missing_val.enabled)
+    }
+
+    let xdg_only = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run/user/500/")])?
+    provide { std.sys.Env.Fixed(xdg_only) } {
+        let cfg = resolve_config([])
+        assert(cfg.enabled)
+        assert(cfg.socket_path == "/run/user/500/telltale.sock")
+    }
+
+    let rel_xdg = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "relative/dir")])?
+    provide { std.sys.Env.Fixed(rel_xdg) } {
+        let cfg = resolve_config([])
+        assert(!cfg.enabled)
+    }
+
+    provide { std.sys.Env.Empty } {
+        let cfg = resolve_config([])
+        assert(!cfg.enabled)
+    }
+}
+
+test "socket path validation and mode 0700 checks fail closed" {
+    assert(validate_socket_path("/run/user/1000/telltale.sock"))
+    assert(!validate_socket_path(""))
+    assert(!validate_socket_path("telltale.sock"))
+    assert(!validate_socket_path("/run/user/1000/"))
+    assert(!validate_socket_path("/run/../tmp/telltale.sock"))
+    assert(!validate_socket_path("/tmp/bad\nsock"))
+    let too_long = "/${std.text.repeat("a", MAX_SOCKET_PATH_BYTES)}"
+    assert(!validate_socket_path(too_long))
+
+    assert(is_mode_0700(0o040700u16))
+    assert(is_mode_0700(0o700u16))
+    assert(!is_mode_0700(0u16))
+    assert(!is_mode_0700(0o755u16))
+    assert(!is_mode_0700(0o770u16))
+    assert(!is_mode_0700(0o705u16))
+    assert(!is_mode_0700(0o600u16))
+
+    provide { std.sys.MemFs() } {
+        assert(!check_uds_parent_0700("/run/telltale/telltale.sock"))
+        std.sys.Fs.make_dir_all("/run/telltale")?
+        std.sys.Fs.write("/run/telltale/telltale.sock", std.bytes.of_str("not-a-sock"))?
+        assert(!check_uds_parent_0700("/run/telltale/telltale.sock"))
+        std.sys.Fs.symlink("/run/telltale/telltale.sock", "/run/telltale/link.sock")?
+        assert(!check_uds_parent_0700("/run/telltale/link.sock"))
+    }
+}
+
+test "serialise_metrics_json produces deterministic escaped payload within bounds" {
+    let samples: Vec<MetricSample> = [
+        metric_index_ms(42, 1000).with_label("lang", "blood\"0.0.25\\ok"),
+        metric_files_indexed(3, 1001),
+        metric_symbols_total(99, 1002),
+        metric_capsule_bytes(1024, 1003),
+        metric_contract_ms(5, 1004),
+        metric_contract_violations_total(2, 1005),
+        MetricSample { name: "foreign_metric", kind: .Counter, value: 1, timestamp_ms: 0, labels: [] },
+    ]
+    let .Some(json) = serialise_metrics_json(samples, MAX_PAYLOAD_BYTES) else {
+        assert(false)
+        return
+    }
+    assert(json.starts_with("{\"namespace\":\"sightline_\",\"metrics\":["))
+    assert(json.contains("\"name\":\"sightline_index_ms\",\"kind\":\"histogram_ms\",\"value\":42,\"ts_ms\":1000"))
+    assert(json.contains("\"labels\":{\"lang\":\"blood\\\"0.0.25\\\\ok\"}"))
+    assert(json.contains("\"name\":\"sightline_contract_violations_total\",\"kind\":\"counter\",\"value\":2"))
+    assert(!json.contains("foreign_metric"))
+
+    assert(serialise_metrics_json(samples, 40).is_none())
+    let only_invalid: Vec<MetricSample> = [
+        MetricSample { name: "invalid", kind: .Gauge, value: 1, timestamp_ms: 0, labels: [] },
+    ]
+    assert(serialise_metrics_json(only_invalid, MAX_PAYLOAD_BYTES).is_none())
+}
+
+test "build_ingest_request emits bounded HTTP POST v1 ingest frame" {
+    let body = "{\"namespace\":\"sightline_\",\"metrics\":[]}"
+    let .Some(req) = build_ingest_request(body, MAX_REQUEST_BYTES) else {
+        assert(false)
+        return
+    }
+    assert(req.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+    assert(req.contains("Content-Type: application/json\r\n"))
+    assert(req.contains("Content-Length: ${body.len()}\r\n"))
+    assert(req.contains("Connection: close\r\n\r\n"))
+    assert(req.ends_with(body))
+
+    assert(build_ingest_request("", MAX_REQUEST_BYTES).is_none())
+    assert(build_ingest_request(body, 64).is_none())
+}
+
+test "emit_batch enforces disabled invalid bounds timeout and silent outcomes via mock" {
+    let samples: Vec<MetricSample> = [metric_index_ms(11, 2000)]
+
+    let m_dis = mock_with_reply(.Sent)
+    assert(emit_batch(TelltaleConfig.disabled(), samples, mut m_dis) == .Disabled)
+    assert(m_dis.calls == 0)
+
+    let bad_cfg = TelltaleConfig {
+        enabled: true,
+        socket_path: "relative.sock",
+        timeout_ms: 50,
+        max_payload_bytes: MAX_PAYLOAD_BYTES,
+        require_mode_0700: true,
+    }
+    let m_bad = mock_with_reply(.Sent)
+    assert(emit_batch(bad_cfg, samples, mut m_bad) == .InvalidPath)
+    assert(m_bad.calls == 0)
+
+    let m_empty = mock_with_reply(.Sent)
+    let cfg = TelltaleConfig.new("/run/user/1000/telltale.sock", 99999)
+    assert(cfg.timeout_ms == MAX_TIMEOUT_MS)
+    assert(emit_batch(cfg, [], mut m_empty) == .NoValidMetrics)
+    assert(m_empty.calls == 0)
+
+    let tiny_cfg = TelltaleConfig {
+        enabled: true,
+        socket_path: "/run/user/1000/telltale.sock",
+        timeout_ms: 25,
+        max_payload_bytes: 32,
+        require_mode_0700: true,
+    }
+    let m_tiny = mock_with_reply(.Sent)
+    assert(emit_batch(tiny_cfg, samples, mut m_tiny) == .PayloadTooLarge)
+    assert(m_tiny.calls == 0)
+
+    let m_ok = mock_with_reply(.Sent)
+    let ok_cfg = TelltaleConfig.new("/run/user/1000/telltale.sock", 75)
+    assert(emit_batch(ok_cfg, samples, mut m_ok) == .Sent)
+    assert(m_ok.calls == 1)
+    assert(m_ok.last_path == "/run/user/1000/telltale.sock")
+    assert(m_ok.last_timeout_ms == 75)
+    assert(m_ok.last_request.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+
+    let m_to = mock_with_reply(.TimedOut)
+    assert(emit_batch(ok_cfg, samples, mut m_to) == .TimedOut)
+    let m_rej = mock_with_reply(.Rejected)
+    assert(emit_batch(ok_cfg, samples, mut m_rej) == .Rejected)
+    assert(m_to.calls == 1 && m_rej.calls == 1)
+}
+
+test "default BoundedUnixTransport fails closed without blocking connect" {
+    let sample_req = "POST /v1/ingest HTTP/1.1\r\n\r\n{}"
+    let raw: [u8] = sample_req
+    let t = BoundedUnixTransport {}
+    assert(t.send_frame("bad", raw, 50) == .InvalidPath)
+    assert(t.send_frame("/run/user/1000/telltale.sock", raw, 0) == .TimedOut)
+    assert(t.send_frame("/run/user/1000/telltale.sock", raw, MAX_TIMEOUT_MS + 1) == .TimedOut)
+    assert(t.send_frame("/run/user/1000/telltale.sock", [], 50) == .PayloadTooLarge)
+    assert(t.send_frame("/run/user/1000/telltale.sock", raw, 50) == .TransportUnavailable)
+
+    provide { std.sys.MemFs() } {
+        let cfg = TelltaleConfig.new("/run/user/1000/telltale.sock", 50)
+        let m = mock_with_reply(.Sent)
+        let samples: Vec<MetricSample> = [metric_capsule_bytes(512, 3000)]
+        assert(emit_batch_checked(cfg, samples, mut m) == .InsecureEndpoint)
+        assert(m.calls == 0)
+        emit_sightline_metrics(cfg, samples)
+        emit_sightline_metrics(TelltaleConfig.disabled(), samples)
+    }
+}
