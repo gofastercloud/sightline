@@ -1,0 +1,459 @@
+/// Consolidated 5-verb stdio MCP server for Sightline (`mcp`, `mcp.stdio`, `jsonrpc`).
+///
+/// Serves `sightline_index`, `sightline_closure`, `sightline_capsule`, `sightline_tests`,
+/// and `sightline_contract` over newline-delimited JSON-RPC stdio with zero shell exec.
+/// Emits optional Telltale metrics with real monotonic `std.sys.Clock.now()` elapsed deltas.
+namespace sightline.server
+
+pub const MCP_SERVER_NAME: str = "sightline"
+pub const MCP_SERVER_VERSION: str = "0.1.0"
+pub const TOOL_INDEX: str = "sightline_index"
+pub const TOOL_CLOSURE: str = "sightline_closure"
+pub const TOOL_CAPSULE: str = "sightline_capsule"
+pub const TOOL_TESTS: str = "sightline_tests"
+pub const TOOL_CONTRACT: str = "sightline_contract"
+pub const DEFAULT_MCP_MAX_MESSAGE_BYTES: u64 = mcp.DEFAULT_MAX_MESSAGE_BYTES
+pub const HARD_MCP_MAX_MESSAGE_BYTES: u64 = 16_777_216
+
+/// Fail-closed error taxonomy for MCP server construction and stdio transport execution.
+@derive(Copy, Eq, Show)
+pub enum McpServerError {
+    InitFailed
+    TransportFailed
+    InvalidConfig
+}
+
+/// Configuration for running Sightline's stdio MCP server.
+@derive(Eq, Show)
+pub struct McpServerConfig {
+    pub server_name: str
+    pub server_version: str
+    pub max_message_bytes: u64
+    pub telemetry: sightline.telemetry.TelltaleConfig
+    pub index_limits: sightline.index.IndexLimits
+}
+
+pub fn McpServerConfig.default() -> McpServerConfig {
+    McpServerConfig {
+        server_name: MCP_SERVER_NAME,
+        server_version: MCP_SERVER_VERSION,
+        max_message_bytes: DEFAULT_MCP_MAX_MESSAGE_BYTES,
+        telemetry: sightline.telemetry.TelltaleConfig.disabled(),
+        index_limits: sightline.index.IndexLimits.default(),
+    }
+}
+
+pub fn McpServerConfig.with_telemetry(
+    move cfg: McpServerConfig, move telemetry: sightline.telemetry.TelltaleConfig,
+) -> McpServerConfig {
+    McpServerConfig { telemetry: telemetry, ..cfg }
+}
+
+pub fn McpServerConfig.with_max_message_bytes(
+    move cfg: McpServerConfig, max_bytes: u64,
+) -> McpServerConfig {
+    McpServerConfig { max_message_bytes: clamp_mcp_max_bytes(max_bytes), ..cfg }
+}
+
+/// Operational counters returned when `serve_mcp_stdio` stops on EOF or broken pipe.
+@derive(Copy, Eq, Show)
+pub struct McpServeStats {
+    pub initialised: bool
+    pub tool_calls: u64
+    pub tool_errors: u64
+    pub telemetry_batches: u64
+}
+
+pub fn McpServeStats.empty() -> McpServeStats {
+    McpServeStats { initialised: false, tool_calls: 0, tool_errors: 0, telemetry_batches: 0 }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct IndexToolArgs {
+    pub repo_root: str
+    pub db_path: str
+    pub max_files: u64 = 0
+    pub max_file_bytes: u64 = 0
+    pub max_dir_depth: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IndexToolOutput {
+    pub db_path: str
+    pub elapsed_ms: u64
+    pub files_total: u64
+    pub symbols_total: u64
+    pub files_parsed: u64
+    pub cache_hits: u64
+    pub files_removed: u64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ClosureToolArgs {
+    pub seeds: Vec<str>
+    pub graph: Option<sightline.model.RepoGraph> = .None
+    pub max_depth: u64 = 0
+    pub max_files: u64 = 0
+    pub include_unmatched_calls: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CapsuleToolArgs {
+    pub task_id: u64 = 0
+    pub tree_sha: str = ""
+    pub owned_files: Vec<str> = []
+    pub budget_bytes: u64 = 0
+    pub graph: Option<sightline.model.RepoGraph> = .None
+    pub closure: Option<sightline.analysis.ImpactClosure> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TestsToolArgs {
+    pub seeds: Vec<str>
+    pub graph: Option<sightline.model.RepoGraph> = .None
+    pub max_depth: u64 = 0
+    pub max_files: u64 = 0
+    pub include_unmatched_calls: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ContractToolArgs {
+    pub before_graph: sightline.model.RepoGraph
+    pub after_graph: sightline.model.RepoGraph
+    pub before_sources: Vec<sightline.analysis.SourceFile> = []
+    pub after_sources: Vec<sightline.analysis.SourceFile> = []
+    pub policy: Option<sightline.analysis.ContractPolicy> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContractToolOutput {
+    pub elapsed_ms: u64
+    pub report: sightline.analysis.ContractReport
+}
+
+priv enum ToolOutcome {
+    Ok { result: mcp.Tool.Result }
+    RpcErr { err: jsonrpc.RpcError }
+}
+
+priv struct ServerState {
+    active_graph: Option<sightline.model.RepoGraph>
+    stats: McpServeStats
+}
+
+/// Computes whole elapsed milliseconds between two monotonic `std.sys.Clock.now()` readings.
+pub fn monotonic_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { return 0 }
+    (end_ns - start_ns) / 1_000_000
+}
+
+/// Builds the validated 5-tool MCP catalog exposed by Sightline.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { McpServerError } {
+    let tools: Vec<mcp.Tool> = [
+        build_tool(
+            TOOL_INDEX,
+            "Incrementally index a confined repository into SQLite and cache the RepoGraph.",
+            r#"{"type":"object","properties":{"repo_root":{"type":"string"},"db_path":{"type":"string"},"max_files":{"type":"integer"},"max_file_bytes":{"type":"integer"},"max_dir_depth":{"type":"integer"}},"required":["repo_root","db_path"],"additionalProperties":false}"#,
+            false,
+        )?,
+        build_tool(
+            TOOL_CLOSURE,
+            "Compute transitive reverse-import and reverse-call impact closure from seed files.",
+            r#"{"type":"object","properties":{"seeds":{"type":"array","items":{"type":"string"}},"graph":{"type":"object"},"max_depth":{"type":"integer"},"max_files":{"type":"integer"},"include_unmatched_calls":{"type":"boolean"}},"required":["seeds"],"additionalProperties":false}"#,
+            true,
+        )?,
+        build_tool(
+            TOOL_CAPSULE,
+            "Generate a deterministic token-budgeted Signature Capsule for task context.",
+            r#"{"type":"object","properties":{"task_id":{"type":"integer"},"tree_sha":{"type":"string"},"owned_files":{"type":"array","items":{"type":"string"}},"budget_bytes":{"type":"integer"},"graph":{"type":"object"},"closure":{"type":"object"}},"additionalProperties":false}"#,
+            true,
+        )?,
+        build_tool(
+            TOOL_TESTS,
+            "Select affected test files and test symbols for the given seed files.",
+            r#"{"type":"object","properties":{"seeds":{"type":"array","items":{"type":"string"}},"graph":{"type":"object"},"max_depth":{"type":"integer"},"max_files":{"type":"integer"},"include_unmatched_calls":{"type":"boolean"}},"required":["seeds"],"additionalProperties":false}"#,
+            true,
+        )?,
+        build_tool(
+            TOOL_CONTRACT,
+            "Verify effect monotonicity, export surface diff, test monotonicity, and secret taint.",
+            r#"{"type":"object","properties":{"before_graph":{"type":"object"},"after_graph":{"type":"object"},"before_sources":{"type":"array"},"after_sources":{"type":"array"},"policy":{"type":"object"}},"required":["before_graph","after_graph"],"additionalProperties":false}"#,
+            true,
+        )?,
+    ]
+    mcp.Catalog.new(tools: move tools) catch { _ => fail .InitFailed }
+}
+
+/// Constructs a configured `mcp.Session` loaded with Sightline's 5-verb catalog.
+pub fn new_mcp_session(cfg: McpServerConfig) -> mcp.Session fails { McpServerError } {
+    if cfg.server_name.is_empty() || cfg.server_version.is_empty() { fail .InvalidConfig }
+    let catalog = build_mcp_catalog()?
+    let s_cfg = mcp.Session.Config {
+        max_message_bytes: clamp_mcp_max_bytes(cfg.max_message_bytes),
+        instructions: .Some(
+            "Use sightline_index to index a repo, then sightline_closure, sightline_capsule, sightline_tests, or sightline_contract.",
+        ),
+        ..mcp.Session.Config.new(cfg.server_name.clone(), cfg.server_version.clone())
+    }
+    mcp.Session.new(move s_cfg, move catalog) catch { _ => fail .InitFailed }
+}
+
+/// Runs the consolidated 5-verb stdio MCP server loop using the default Telltale transport.
+pub fn serve_mcp_stdio_default(
+    cfg: McpServerConfig,
+) -> McpServeStats needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { McpServerError } {
+    let transport = sightline.telemetry.BoundedUnixTransport {}
+    serve_mcp_stdio(cfg, mut transport)?
+}
+
+/// Runs the consolidated 5-verb stdio MCP server loop with an injectable telemetry transport.
+///
+/// Serves until stdin reaches EOF or stdout reports a broken pipe. Never writes to stderr.
+pub fn serve_mcp_stdio<T: sightline.telemetry.TelltaleTransport>(
+    cfg: McpServerConfig, mut telemetry_transport: T,
+) -> McpServeStats needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { McpServerError } {
+    let session = new_mcp_session(cfg)?
+    let runner = mcp.stdio.Runner.new()
+    let state = ServerState { active_graph: .None, stats: McpServeStats.empty() }
+    loop {
+        let next = runner.next(mut session) catch { _ => fail .TransportFailed }
+        let .Some(event) = next else { break }
+        handle_mcp_event(cfg, mut state, mut session, move event, mut telemetry_transport)
+    }
+    state.stats
+}
+
+priv fn clamp_mcp_max_bytes(raw: u64) -> u64 {
+    if raw == 0 { return DEFAULT_MCP_MAX_MESSAGE_BYTES }
+    if raw > HARD_MCP_MAX_MESSAGE_BYTES { return HARD_MCP_MAX_MESSAGE_BYTES }
+    raw
+}
+
+priv fn build_tool(
+    name: str, description: str, schema_json: str, read_only: bool,
+) -> mcp.Tool fails { McpServerError } {
+    let schema = mcp.Schema.parse(schema_json) catch { _ => fail .InitFailed }
+    let ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+    mcp.Tool.new(name.clone(), description.clone(), move schema).with_annotations(move ann)
+}
+
+priv fn current_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn emit_telemetry<T: sightline.telemetry.TelltaleTransport>(
+    cfg: sightline.telemetry.TelltaleConfig,
+    samples: [sightline.telemetry.MetricSample],
+    mut transport: T,
+    mut stats: McpServeStats,
+) needs { std.sys.Fs } {
+    let outcome = sightline.telemetry.emit_batch_checked(cfg, samples, mut transport)
+    match outcome {
+        .Sent => { stats.telemetry_batches += 1 },
+        _ => {},
+    }
+}
+
+priv fn handle_mcp_event<T: sightline.telemetry.TelltaleTransport>(
+    cfg: McpServerConfig, mut state: ServerState, mut session: mcp.Session,
+    move event: mcp.Event, mut transport: T,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move event {
+        .Initialized { .. } => { state.stats.initialised = true },
+        .CallTool { call } => {
+            state.stats.tool_calls += 1
+            let out = dispatch_tool(cfg, mut state, call, mut transport)
+            match move out {
+                .Ok { result } => {
+                    if result.is_error() { state.stats.tool_errors += 1 }
+                    let _ = session.reply_tool(call.id, move result)
+                },
+                .RpcErr { err } => {
+                    state.stats.tool_errors += 1
+                    let _ = session.reply_error(call.id, move err)
+                },
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn dispatch_tool<T: sightline.telemetry.TelltaleTransport>(
+    cfg: McpServerConfig, mut state: ServerState, call: mcp.Tool.Call, mut transport: T,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if call.name == TOOL_INDEX { return handle_index_tool(cfg, mut state, call, mut transport) }
+    if call.name == TOOL_CLOSURE { return handle_closure_tool(state, call) }
+    if call.name == TOOL_CAPSULE { return handle_capsule_tool(cfg, mut state, call, mut transport) }
+    if call.name == TOOL_TESTS { return handle_tests_tool(state, call) }
+    if call.name == TOOL_CONTRACT { return handle_contract_tool(cfg, mut state, call, mut transport) }
+    invalid_params_err("unknown tool: ${call.name}")
+}
+
+priv fn handle_index_tool<T: sightline.telemetry.TelltaleTransport>(
+    cfg: McpServerConfig, mut state: ServerState, call: mcp.Tool.Call, mut transport: T,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let args = call.decode<IndexToolArgs>() catch { bad => return invalid_params_err(bad.format()) }
+    let limits = resolve_index_limits(cfg.index_limits, args)
+    let start_ns = std.sys.Clock.now()
+    let indexed = try { sightline.index.index_repo(args.repo_root, args.db_path, limits)? }
+    let elapsed_ms = monotonic_elapsed_ms(start_ns, std.sys.Clock.now())
+    let res = match move indexed {
+        .Ok(r) => r,
+        .Err(err) => return tool_err("index_failed: ${err}"),
+    }
+    let files_total = res.graph.files.len()
+    let symbols_total = res.graph.symbol_count()
+    state.active_graph = .Some(res.graph.clone())
+    let ts_ms = current_wall_ms()
+    emit_telemetry(cfg.telemetry, [
+        sightline.telemetry.metric_index_ms(elapsed_ms, ts_ms),
+        sightline.telemetry.metric_files_indexed(files_total, ts_ms),
+        sightline.telemetry.metric_symbols_total(symbols_total, ts_ms),
+    ], mut transport, mut state.stats)
+    structured_ok(IndexToolOutput {
+        db_path: args.db_path.clone(), elapsed_ms, files_total, symbols_total,
+        files_parsed: res.files_parsed, cache_hits: res.cache_hits, files_removed: res.files_removed,
+    })
+}
+
+priv fn handle_closure_tool(state: ServerState, call: mcp.Tool.Call) -> ToolOutcome {
+    let args = call.decode<ClosureToolArgs>() catch { bad => return invalid_params_err(bad.format()) }
+    match (try {
+        resolve_graph_and_closure(
+            state, args.graph, args.seeds, args.max_depth, args.max_files, args.include_unmatched_calls,
+        )?
+    }) {
+        .Ok((_, closure)) => structured_ok(closure),
+        .Err(out) => out,
+    }
+}
+
+priv fn handle_capsule_tool<T: sightline.telemetry.TelltaleTransport>(
+    cfg: McpServerConfig, mut state: ServerState, call: mcp.Tool.Call, mut transport: T,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let args = call.decode<CapsuleToolArgs>() catch { bad => return invalid_params_err(bad.format()) }
+    let .Some(graph) = pick_graph(state, args.graph) else { return tool_err("no_graph_loaded") }
+    let closure = match args.closure {
+        .Some(c) => c.clone(),
+        .None => sightline.analysis.compute_impact_closure(
+            graph, args.owned_files, sightline.analysis.ClosureOptions.default(),
+        ) catch { err => return tool_err("closure_failed: ${err}") },
+    }
+    let req = sightline.analysis.CapsuleRequest {
+        task_id: args.task_id, tree_sha: args.tree_sha.clone(),
+        owned_files: args.owned_files.clone(), budget_bytes: args.budget_bytes,
+    }
+    let cap = sightline.analysis.build_signature_capsule(graph, closure, req) catch {
+        err => return tool_err("capsule_failed: ${err}"),
+    }
+    let ts_ms = current_wall_ms()
+    emit_telemetry(cfg.telemetry, [
+        sightline.telemetry.metric_capsule_bytes(cap.serialised_bytes, ts_ms),
+    ], mut transport, mut state.stats)
+    structured_ok(cap)
+}
+
+priv fn handle_tests_tool(state: ServerState, call: mcp.Tool.Call) -> ToolOutcome {
+    let args = call.decode<TestsToolArgs>() catch { bad => return invalid_params_err(bad.format()) }
+    match (try {
+        resolve_graph_and_closure(
+            state, args.graph, args.seeds, args.max_depth, args.max_files, args.include_unmatched_calls,
+        )?
+    }) {
+        .Ok((graph, closure)) => structured_ok(sightline.analysis.select_affected_tests(graph, closure)),
+        .Err(out) => out,
+    }
+}
+
+priv fn resolve_graph_and_closure(
+    state: ServerState, explicit: Option<sightline.model.RepoGraph>, seeds: [str],
+    max_depth: u64, max_files: u64, include_unmatched_calls: bool,
+) -> (sightline.model.RepoGraph, sightline.analysis.ImpactClosure) fails { ToolOutcome } {
+    let .Some(graph) = pick_graph(state, explicit) else { fail tool_err("no_graph_loaded") }
+    let opts = closure_options(max_depth, max_files, include_unmatched_calls)
+    let closure = sightline.analysis.compute_impact_closure(graph, seeds, opts) catch {
+        err => fail tool_err("closure_failed: ${err}"),
+    }
+    (graph, closure)
+}
+
+priv fn handle_contract_tool<T: sightline.telemetry.TelltaleTransport>(
+    cfg: McpServerConfig, mut state: ServerState, call: mcp.Tool.Call, mut transport: T,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let args = call.decode<ContractToolArgs>() catch { bad => return invalid_params_err(bad.format()) }
+    let policy = match args.policy {
+        .Some(p) => p.clone(),
+        .None => sightline.analysis.ContractPolicy.strict(),
+    }
+    let start_ns = std.sys.Clock.now()
+    let checked = try {
+        sightline.analysis.verify_change_contract(
+            args.before_graph, args.after_graph, args.before_sources, args.after_sources, policy,
+        )?
+    }
+    let elapsed_ms = monotonic_elapsed_ms(start_ns, std.sys.Clock.now())
+    let report = match move checked {
+        .Ok(r) => r,
+        .Err(err) => return tool_err("contract_failed: ${err}"),
+    }
+    let ts_ms = current_wall_ms()
+    emit_telemetry(cfg.telemetry, [
+        sightline.telemetry.metric_contract_ms(elapsed_ms, ts_ms),
+        sightline.telemetry.metric_contract_violations_total(report.violations.len(), ts_ms),
+    ], mut transport, mut state.stats)
+    structured_ok(ContractToolOutput { elapsed_ms, report })
+}
+
+priv fn resolve_index_limits(
+    base: sightline.index.IndexLimits, args: IndexToolArgs,
+) -> sightline.index.IndexLimits {
+    sightline.index.IndexLimits {
+        max_files: if args.max_files > 0 { args.max_files } else { base.max_files },
+        max_file_bytes: if args.max_file_bytes > 0 { args.max_file_bytes } else { base.max_file_bytes },
+        max_dir_depth: if args.max_dir_depth > 0 { args.max_dir_depth } else { base.max_dir_depth },
+    }
+}
+
+priv fn closure_options(
+    max_depth: u64, max_files: u64, include_unmatched_calls: bool,
+) -> sightline.analysis.ClosureOptions {
+    let def = sightline.analysis.ClosureOptions.default()
+    sightline.analysis.ClosureOptions {
+        max_depth: if max_depth > 0 { max_depth } else { def.max_depth },
+        max_files: if max_files > 0 { max_files } else { def.max_files },
+        include_unmatched_calls,
+    }
+}
+
+priv fn pick_graph(
+    state: ServerState, explicit: Option<sightline.model.RepoGraph>,
+) -> Option<sightline.model.RepoGraph> {
+    match explicit {
+        .Some(g) => .Some(g.clone()),
+        .None => match state.active_graph { .Some(g) => .Some(g.clone()), .None => .None },
+    }
+}
+
+priv fn structured_ok<T: std.Json>(value: T) -> ToolOutcome {
+    let res = mcp.Tool.Result.structured<T>(value) catch { _ => return tool_err("encode_failed") }
+    .Ok { result: move res }
+}
+
+priv fn tool_err(move msg: str) -> ToolOutcome {
+    .Ok { result: mcp.Tool.Result.error(move msg) }
+}
+
+priv fn invalid_params_err(move msg: str) -> ToolOutcome {
+    .RpcErr { err: jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: move msg, data: .None } }
+}

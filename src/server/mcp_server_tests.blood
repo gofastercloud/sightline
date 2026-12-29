@@ -1,0 +1,214 @@
+/// Deterministic unit and integration tests for `sightline.server` stdio MCP server.
+/// Uses `Stdio.Capture`, `std.sys.Clock.Test`, and a recording Telltale transport;
+/// zero wall-clock sleeps, zero timing assertions, zero shell exec, zero `pub` items.
+namespace sightline.server
+
+struct SpyTelemetry {
+    requests: Vec<str>
+}
+
+impl sightline.telemetry.TelltaleTransport for SpyTelemetry {
+    fn send_frame(
+        mut spy: SpyTelemetry, _socket_path: str, request: [u8], _timeout_ms: u64,
+    ) -> sightline.telemetry.EmitOutcome {
+        let text = std.text.from_utf8_slice(request) catch { _ => "" }
+        spy.requests.push(text)
+        .Sent
+    }
+}
+
+fn new_spy() -> SpyTelemetry {
+    SpyTelemetry { requests: [] }
+}
+
+fn init_req_line() -> str {
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#
+}
+
+fn call_tool_line(id: i64, name: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_json}}}"
+}
+
+fn sample_contract_pair() -> (sightline.model.RepoGraph, sightline.model.RepoGraph) {
+    let id = sightline.model.SymbolId.for_symbol(.Blood, "src/api.blood", "fetch", 1) catch {
+        _ => return (sightline.model.RepoGraph.empty(), sightline.model.RepoGraph.empty()),
+    }
+    let before_sym = sightline.model.SymbolNode {
+        id: id.clone(), name: "fetch", qualified_name: "demo.fetch", kind: .Function,
+        visibility: .Public, language: .Blood, path: "src/api.blood", start_line: 1, end_line: 3,
+        signature: "pub fn fetch() -> u64", effects: sightline.model.EffectSet.empty(),
+        fields: [], doc: "", body_hash: "",
+    }
+    let after_effects = sightline.model.EffectSet.new(["std.sys.Net"], []) catch {
+        _ => sightline.model.EffectSet.empty(),
+    }
+    let after_sym = sightline.model.SymbolNode {
+        effects: after_effects,
+        ..before_sym.clone()
+    }
+    let b_file = sightline.model.FileIndex.new("src/api.blood", .Blood, "h1", 24, 3, [before_sym], [], []) catch {
+        _ => return (sightline.model.RepoGraph.empty(), sightline.model.RepoGraph.empty()),
+    }
+    let a_file = sightline.model.FileIndex.new("src/api.blood", .Blood, "h2", 40, 3, [after_sym], [], []) catch {
+        _ => return (sightline.model.RepoGraph.empty(), sightline.model.RepoGraph.empty()),
+    }
+    let before_g = sightline.model.RepoGraph.new([b_file]) catch { _ => sightline.model.RepoGraph.empty() }
+    let after_g = sightline.model.RepoGraph.new([a_file]) catch { _ => sightline.model.RepoGraph.empty() }
+    (before_g, after_g)
+}
+
+test "catalog exposes exact five consolidated Sightline MCP tools" {
+    let catalog = build_mcp_catalog()?
+    let tools = catalog.tools()
+    assert(tools.len() == 5)
+    assert(tools[0].name == TOOL_INDEX)
+    assert(tools[1].name == TOOL_CLOSURE)
+    assert(tools[2].name == TOOL_CAPSULE)
+    assert(tools[3].name == TOOL_TESTS)
+    assert(tools[4].name == TOOL_CONTRACT)
+}
+
+test "monotonic_elapsed_ms computes non-zero deltas and clamps backward ticks" {
+    assert(monotonic_elapsed_ms(1_000_000, 18_500_000) == 17)
+    assert(monotonic_elapsed_ms(5_000_000, 5_000_000) == 0)
+    assert(monotonic_elapsed_ms(9_000_000, 2_000_000) == 0)
+    assert(monotonic_elapsed_ms(0, 250_000_000) == 250)
+}
+
+test "stdio MCP server runs all five verbs and emits real monotonic Telltale deltas" {
+    let spy = new_spy()
+    let tel_cfg = sightline.telemetry.TelltaleConfig {
+        enabled: true,
+        socket_path: "/tmp/sightline-test-telltale.sock",
+        timeout_ms: 100,
+        max_payload_bytes: sightline.telemetry.MAX_PAYLOAD_BYTES,
+        require_mode_0700: false,
+    }
+    let srv_cfg = McpServerConfig.default()
+        .with_max_message_bytes(262_144)
+        .with_telemetry(move tel_cfg)
+
+    let (before_g, after_g) = sample_contract_pair()
+    let contract_args = "{\"before_graph\":${std.json.encode(before_g)},\"after_graph\":${std.json.encode(after_g)}}"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mcp")?
+        defer { let _ = try tmp.close() }
+        let repo = "${tmp.path()}/repo"
+        let src_dir = "${repo}/src"
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.write(
+            "${src_dir}/lib.blood",
+            std.bytes.of_str("namespace demo\npub fn add(a: u64, b: u64) -> u64 { a + b }\n"),
+        )?
+        std.sys.Fs.write(
+            "${src_dir}/lib_tests.blood",
+            std.bytes.of_str("namespace demo\ntest \"adds\" { assert(add(1, 2) == 3) }\n"),
+        )?
+        let db_path = "${tmp.path()}/idx.db"
+        let idx_args = "{\"repo_root\":\"${repo}\",\"db_path\":\"${db_path}\"}"
+
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            // Deterministic 7 ms per clock read so start_ns -> end_ns delta is strictly non-zero.
+            std.sys.Clock.TestControl.set_step(std.time.millis(7))
+            std.sys.Stdio.Capture.feed_text("${init_req_line()}\n")
+            std.sys.Stdio.Capture.feed_text(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            )
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            std.sys.Stdio.Capture.feed_text("${call_tool_line(3, TOOL_INDEX, idx_args)}\n")
+            std.sys.Stdio.Capture.feed_text(
+                "${call_tool_line(4, TOOL_CLOSURE, "{\"seeds\":[\"src/lib.blood\"]}")}\n",
+            )
+            std.sys.Stdio.Capture.feed_text(
+                "${call_tool_line(5, TOOL_CAPSULE, "{\"task_id\":12,\"tree_sha\":\"abc123\",\"owned_files\":[\"src/lib.blood\"],\"budget_bytes\":1024}")}\n",
+            )
+            std.sys.Stdio.Capture.feed_text(
+                "${call_tool_line(6, TOOL_TESTS, "{\"seeds\":[\"src/lib.blood\"]}")}\n",
+            )
+            std.sys.Stdio.Capture.feed_text("${call_tool_line(7, TOOL_CONTRACT, contract_args)}\n")
+
+            let stats = serve_mcp_stdio(srv_cfg, mut spy)?
+            assert(stats.initialised)
+            assert(stats.tool_calls == 5)
+            assert(stats.tool_errors == 0)
+            assert(stats.telemetry_batches == 3)
+            assert(std.sys.Stdio.Capture.stderr_bytes().is_empty())
+
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert(lines.len() == 7)
+            for i in 0..lines.len() {
+                assert(jsonrpc.parse_response(lines[i])?.is_ok())
+            }
+            assert(lines[1].contains(TOOL_INDEX))
+            assert(lines[1].contains(TOOL_CONTRACT))
+            assert(lines[2].contains("\"elapsed_ms\":7"))
+            assert(lines[2].contains("\"files_total\":2"))
+            assert(lines[3].contains("\"impacted_files\""))
+            assert(lines[3].contains("src/lib_tests.blood"))
+            assert(lines[4].contains("\"serialised_bytes\":"))
+            assert(lines[5].contains("\"test_files\""))
+            assert(lines[5].contains("src/lib_tests.blood"))
+            assert(lines[6].contains("\"elapsed_ms\":7"))
+            assert(lines[6].contains("EffectEscalation"))
+        }
+    }
+
+    assert(spy.requests.len() == 3)
+    let idx_tel = spy.requests[0]
+    assert(idx_tel.contains("sightline_index_ms"))
+    assert(idx_tel.contains("\"value\":7"))
+    assert(idx_tel.contains("sightline_files_indexed"))
+    assert(idx_tel.contains("sightline_symbols_total"))
+    assert(spy.requests[1].contains("sightline_capsule_bytes"))
+    let ct_tel = spy.requests[2]
+    assert(ct_tel.contains("sightline_contract_ms"))
+    assert(ct_tel.contains("\"value\":7"))
+    assert(ct_tel.contains("sightline_contract_violations_total"))
+    assert(ct_tel.contains("\"value\":1"))
+}
+
+test "invalid args return jsonrpc -32602 and missing graph returns tool error" {
+    let spy = new_spy()
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.MemFs() } {
+        std.sys.Stdio.Capture.feed_text("${init_req_line()}\n")
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "${call_tool_line(2, TOOL_CLOSURE, "{\"seeds\":[\"a.blood\"],\"bogus\":1}")}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "${call_tool_line(3, TOOL_TESTS, "{\"seeds\":[\"a.blood\"]}")}\n",
+        )
+        let stats = serve_mcp_stdio(McpServerConfig.default(), mut spy)?
+        assert(stats.tool_calls == 2)
+        assert(stats.tool_errors == 2)
+        assert(stats.telemetry_batches == 0)
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert(lines.len() == 3)
+        let bad_resp = jsonrpc.parse_response(lines[1])?
+        assert(bad_resp.error() is .Some(e) && e.code == jsonrpc.ERR_INVALID_PARAMS)
+        assert(lines[2].contains("\"isError\":true"))
+        assert(lines[2].contains("no_graph_loaded"))
+    }
+}
+
+test "serve_mcp_stdio_default degrades silently on EOF with disabled telemetry" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.MemFs() } {
+        let stats = serve_mcp_stdio_default(McpServerConfig.default())?
+        assert(!stats.initialised)
+        assert(stats.tool_calls == 0)
+        assert(stats.telemetry_batches == 0)
+        assert(std.sys.Stdio.Capture.stdout_bytes().is_empty())
+        assert(std.sys.Stdio.Capture.stderr_bytes().is_empty())
+    }
+}
+
+test "new_mcp_session rejects empty server name or version" {
+    let bad = McpServerConfig { server_name: "", ..McpServerConfig.default() }
+    assert((try { new_mcp_session(bad)? }).is_err())
+    let bad_ver = McpServerConfig { server_version: "", ..McpServerConfig.default() }
+    assert((try { new_mcp_session(bad_ver)? }).is_err())
+}
