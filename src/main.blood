@@ -1,12 +1,443 @@
-/// Sightline — Polyglot AST Symbol-Graph & Contract Engine.
+/// Sightline — Polyglot AST Symbol-Graph & Contract Engine CLI.
+/// Wires `index|query|closure|capsule|tests|contract|daemon|mcp|doctor` with optional
+/// Telltale telemetry (`--telltale-uds` / `--no-telltale`).
 namespace sightline
 
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_DB_PATH: str = ".sightline/index.db"
+pub const DEFAULT_QUERY_LIMIT: u64 = 64
+const MAX_QUERY_LIMIT: u64 = 512
+
 /// Returns the canonical version banner for Sightline.
-pub fn version_banner() -> str {
-    "sightline 0.1.0"
+pub fn version_banner() -> str { "sightline ${VERSION}" }
+
+/// Fail-closed CLI argument parsing errors.
+@derive(Copy, Eq, Show)
+pub enum CliError { UnknownCommand, MissingFlagValue, InvalidNumber, MissingRequiredFlag, UnknownFlag, ContractRequiresDirectory }
+
+@derive(Eq, Show)
+pub struct IndexCmdArgs { pub repo: str, pub db: str, pub max_files: u64, pub max_file_bytes: u64, pub max_dir_depth: u64 }
+@derive(Eq, Show)
+pub struct QueryCmdArgs { pub repo: str, pub db: str, pub name: str, pub path: str, pub limit: u64 }
+@derive(Eq, Show)
+pub struct ScopeCmdArgs { pub repo: str, pub db: str, pub seeds: Vec<str>, pub max_depth: u64, pub max_files: u64, pub exact_calls: bool }
+@derive(Eq, Show)
+pub struct CapsuleCmdArgs { pub repo: str, pub db: str, pub owned: Vec<str>, pub task_id: u64, pub tree_sha: str, pub budget_bytes: u64 }
+@derive(Eq, Show)
+pub struct ContractCmdArgs {
+    pub before: str, pub after: str, pub db: str
+    pub allow_effect_escalation: bool, pub allow_export_break: bool, pub allow_test_removal: bool
+}
+@derive(Eq, Show)
+pub struct DaemonCmdArgs { pub socket: str, pub repo: str, pub db: str, pub max_frame_bytes: u64, pub max_connections: u64 }
+@derive(Eq, Show)
+pub struct McpCmdArgs { pub max_message_bytes: u64, pub max_files: u64, pub max_file_bytes: u64, pub max_dir_depth: u64 }
+@derive(Eq, Show)
+pub struct DoctorCmdArgs { pub repo: str, pub db: str }
+
+/// Parsed Sightline subcommand.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help, Version
+    Index(IndexCmdArgs), Query(QueryCmdArgs), Closure(ScopeCmdArgs)
+    Capsule(CapsuleCmdArgs), Tests(ScopeCmdArgs), Contract(ContractCmdArgs)
+    Daemon(DaemonCmdArgs), Mcp(McpCmdArgs), Doctor(DoctorCmdArgs)
 }
 
-/// CLI entrypoint.
-pub fn main() needs { std.sys.Stdio } {
-    let _ = std.sys.Stdio.write_out("${version_banner()}\n") catch { _ => {} }
+@derive(Eq, Show)
+priv struct LoadErr { msg: str }
+@derive(Eq, Show, std.Json)
+struct QuerySummary { pub files: u64, pub symbols: u64, pub imports: u64, pub calls: u64, pub matches: Vec<str>, pub truncated: bool }
+@derive(Eq, Show, std.Json)
+struct DoctorLimits { pub max_files: u64, pub max_file_bytes: u64, pub max_dir_depth: u64, pub default_capsule_bytes: u64 }
+@derive(Eq, Show, std.Json)
+struct DoctorReport {
+    pub version: str, pub repo_root: str, pub repo_root_ok: bool, pub db_path: str
+    pub telemetry_enabled: bool, pub telemetry_socket: str, pub telemetry_socket_ok: bool
+    pub supported_languages: Vec<str>, pub limits: DoctorLimits
+}
+@derive(Eq, Show, std.Json)
+struct CliIndexOutput {
+    pub db_path: str, pub elapsed_ms: u64, pub files_total: u64, pub symbols_total: u64
+    pub files_parsed: u64, pub cache_hits: u64, pub files_removed: u64
+}
+@derive(Eq, Show, std.Json)
+struct CliContractOutput { pub elapsed_ms: u64, pub report: sightline.analysis.ContractReport }
+@derive(Eq, Show, std.Json)
+struct CliDaemonOutput {
+    pub accepted: u64, pub handled: u64, pub auth_rejected: u64, pub frame_rejected: u64
+    pub io_errors: u64, pub epipe_or_reset_errors: u64, pub accept_errors: u64
+}
+
+/// CLI process entrypoint returning exit status `0` on success or non-zero on failure.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    run_cli(std.os.args())
+}
+
+/// Parses and executes `raw_args`, returning `0` on success and non-zero on any failure.
+pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let tel_cfg = sightline.telemetry.resolve_config(raw_args)
+    let cmd = parse_cli(raw_args) catch {
+        err => {
+            std.sys.Stdio.eprintln("sightline: ${err}")
+            std.sys.Stdio.eprintln("run 'sightline --help' for usage")
+            return 2u8
+        }
+    }
+    exec_command(cmd, tel_cfg)
+}
+
+/// Strips `--no-telltale` and `--telltale-uds` flags ahead of `--`.
+pub fn strip_telemetry_flags(raw_args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_args.len() {
+        let arg = raw_args[i]
+        if arg == "--" {
+            for j in (i + 1)..raw_args.len() { out.push(raw_args[j].clone()) }
+            break
+        }
+        if arg == sightline.telemetry.TELLTALE_FLAG_DISABLE || arg.starts_with("${sightline.telemetry.TELLTALE_FLAG_UDS}=") {
+            i += 1; continue
+        }
+        if arg == sightline.telemetry.TELLTALE_FLAG_UDS { i += 2; continue }
+        out.push(arg.clone()); i += 1
+    }
+    out
+}
+
+/// Parses raw CLI arguments (excluding argv[0]) into a typed `CliCommand`.
+pub fn parse_cli(raw_args: [str]) -> CliCommand fails { CliError } {
+    let args = strip_telemetry_flags(raw_args)
+    if args.is_empty() { return .Help }
+    let head = args[0]
+    let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    if head == "--help" || head == "-h" || head == "help" { return .Help }
+    if head == "--version" || head == "-V" || head == "version" { return .Version }
+    if head == "index" { return .Index(parse_index_args(rest)?) }
+    if head == "query" { return .Query(parse_query_args(rest)?) }
+    if head == "closure" { return .Closure(parse_scope_args(rest)?) }
+    if head == "capsule" { return .Capsule(parse_capsule_args(rest)?) }
+    if head == "tests" { return .Tests(parse_scope_args(rest)?) }
+    if head == "contract" { return .Contract(parse_contract_args(rest)?) }
+    if head == "daemon" { return .Daemon(parse_daemon_args(rest)?) }
+    if head == "mcp" { return .Mcp(parse_mcp_args(rest)?) }
+    if head == "doctor" { return .Doctor(parse_doctor_args(rest)?) }
+    fail .UnknownCommand
+}
+
+/// Returns concise usage text for Sightline CLI.
+pub fn usage_text() -> str {
+    "Sightline — polyglot AST symbol-graph and change-contract engine\n\nUsage: sightline [global-flags] <command> [options]\n\nCommands: index | query | closure | capsule | tests | contract | daemon | mcp | doctor\nGlobal flags: --telltale-uds <path> | --no-telltale | -h, --help | -V, --version\n"
+}
+
+priv fn take_flag_value(args: [str], idx: u64) -> str fails { CliError } { if idx + 1 >= args.len() { fail .MissingFlagValue }; args[idx + 1].clone() }
+priv fn parse_u64_flag(args: [str], idx: u64) -> u64 fails { CliError } { std.num.parse_u64(take_flag_value(args, idx)?) catch { _ => fail .InvalidNumber } }
+
+priv fn parse_index_args(args: [str]) -> IndexCmdArgs fails { CliError } {
+    let out = IndexCmdArgs { repo: ".", db: DEFAULT_DB_PATH, max_files: 0, max_file_bytes: 0, max_dir_depth: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" { out.repo = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else if a == "--max-files" { out.max_files = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-file-bytes" { out.max_file_bytes = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-dir-depth" { out.max_dir_depth = parse_u64_flag(args, i)?; i += 2 }
+        else { fail .UnknownFlag }
+    }
+    out
+}
+
+priv fn parse_query_args(args: [str]) -> QueryCmdArgs fails { CliError } {
+    let out = QueryCmdArgs { repo: ".", db: DEFAULT_DB_PATH, name: "", path: "", limit: DEFAULT_QUERY_LIMIT }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" { out.repo = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else if a == "--name" { out.name = take_flag_value(args, i)?; i += 2 }
+        else if a == "--path" { out.path = take_flag_value(args, i)?; i += 2 }
+        else if a == "--limit" { out.limit = parse_u64_flag(args, i)?; i += 2 }
+        else { fail .UnknownFlag }
+    }
+    out
+}
+
+priv fn parse_scope_args(args: [str]) -> ScopeCmdArgs fails { CliError } {
+    let out = ScopeCmdArgs { repo: ".", db: DEFAULT_DB_PATH, seeds: [], max_depth: 0, max_files: 0, exact_calls: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" { out.repo = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else if a == "--seed" { out.seeds.push(take_flag_value(args, i)?); i += 2 }
+        else if a == "--max-depth" { out.max_depth = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-files" { out.max_files = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--exact-calls" { out.exact_calls = true; i += 1 }
+        else if !a.starts_with("-") { out.seeds.push(a.clone()); i += 1 }
+        else { fail .UnknownFlag }
+    }
+    if out.seeds.is_empty() { fail .MissingRequiredFlag }
+    out
+}
+
+priv fn parse_capsule_args(args: [str]) -> CapsuleCmdArgs fails { CliError } {
+    let out = CapsuleCmdArgs { repo: ".", db: DEFAULT_DB_PATH, owned: [], task_id: 0, tree_sha: "", budget_bytes: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" { out.repo = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else if a == "--own" { out.owned.push(take_flag_value(args, i)?); i += 2 }
+        else if a == "--task-id" { out.task_id = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--tree-sha" { out.tree_sha = take_flag_value(args, i)?; i += 2 }
+        else if a == "--budget" { out.budget_bytes = parse_u64_flag(args, i)?; i += 2 }
+        else if !a.starts_with("-") { out.owned.push(a.clone()); i += 1 }
+        else { fail .UnknownFlag }
+    }
+    out
+}
+
+priv fn parse_contract_args(args: [str]) -> ContractCmdArgs fails { CliError } {
+    let out = ContractCmdArgs {
+        before: "", after: "", db: DEFAULT_DB_PATH,
+        allow_effect_escalation: false, allow_export_break: false, allow_test_removal: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--before" { out.before = take_flag_value(args, i)?; i += 2 }
+        else if a == "--after" { out.after = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else if a == "--allow-effect-escalation" { out.allow_effect_escalation = true; i += 1 }
+        else if a == "--allow-export-break" { out.allow_export_break = true; i += 1 }
+        else if a == "--allow-test-removal" { out.allow_test_removal = true; i += 1 }
+        else { fail .UnknownFlag }
+    }
+    if out.before.is_empty() || out.after.is_empty() { fail .MissingRequiredFlag }
+    if out.before.ends_with(".json") || out.after.ends_with(".json") { fail .ContractRequiresDirectory }
+    out
+}
+
+priv fn parse_daemon_args(args: [str]) -> DaemonCmdArgs fails { CliError } {
+    let out = DaemonCmdArgs { socket: "", repo: ".", db: DEFAULT_DB_PATH, max_frame_bytes: 0, max_connections: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--socket" { out.socket = take_flag_value(args, i)?; i += 2 }
+        else if a == "--repo" { out.repo = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else if a == "--max-frame-bytes" { out.max_frame_bytes = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-connections" { out.max_connections = parse_u64_flag(args, i)?; i += 2 }
+        else { fail .UnknownFlag }
+    }
+    if out.socket.is_empty() { fail .MissingRequiredFlag }
+    out
+}
+
+priv fn parse_mcp_args(args: [str]) -> McpCmdArgs fails { CliError } {
+    let out = McpCmdArgs { max_message_bytes: 0, max_files: 0, max_file_bytes: 0, max_dir_depth: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--max-message-bytes" { out.max_message_bytes = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-files" { out.max_files = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-file-bytes" { out.max_file_bytes = parse_u64_flag(args, i)?; i += 2 }
+        else if a == "--max-dir-depth" { out.max_dir_depth = parse_u64_flag(args, i)?; i += 2 }
+        else { fail .UnknownFlag }
+    }
+    out
+}
+
+priv fn parse_doctor_args(args: [str]) -> DoctorCmdArgs fails { CliError } {
+    let out = DoctorCmdArgs { repo: ".", db: DEFAULT_DB_PATH }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" { out.repo = take_flag_value(args, i)?; i += 2 }
+        else if a == "--db" { out.db = take_flag_value(args, i)?; i += 2 }
+        else { fail .UnknownFlag }
+    }
+    out
+}
+
+priv fn exec_command(cmd: CliCommand, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    match cmd {
+        .Help => write_line(usage_text()),
+        .Version => write_line("${version_banner()}\n"),
+        .Index(a) => cmd_index(a, tel_cfg),
+        .Query(a) => cmd_query(a),
+        .Closure(a) => cmd_closure(a),
+        .Capsule(a) => cmd_capsule(a, tel_cfg),
+        .Tests(a) => cmd_tests(a),
+        .Contract(a) => cmd_contract(a, tel_cfg),
+        .Daemon(a) => cmd_daemon(a),
+        .Mcp(a) => cmd_mcp(a, tel_cfg),
+        .Doctor(a) => cmd_doctor(a, tel_cfg),
+    }
+}
+
+priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) catch { _ => return 1u8 }; 0u8 }
+priv fn write_json<T: std.Json>(value: T) -> u8 needs { std.sys.Stdio } { write_line("${std.json.encode(value)}\n") }
+priv fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("sightline: ${msg}"); 1u8 }
+priv fn elapsed_and_ts(start_ns: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    (sightline.server.monotonic_elapsed_ms(start_ns, std.sys.Clock.now()), if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() })
+}
+
+priv fn resolve_limits(max_files: u64, max_file_bytes: u64, max_dir_depth: u64) -> sightline.index.IndexLimits {
+    let base = sightline.index.IndexLimits.default()
+    sightline.index.IndexLimits {
+        max_files: if max_files > 0 { max_files } else { base.max_files },
+        max_file_bytes: if max_file_bytes > 0 { max_file_bytes } else { base.max_file_bytes },
+        max_dir_depth: if max_dir_depth > 0 { max_dir_depth } else { base.max_dir_depth },
+    }
+}
+priv fn scope_opts(a: ScopeCmdArgs) -> sightline.analysis.ClosureOptions {
+    let base = sightline.analysis.ClosureOptions.default()
+    sightline.analysis.ClosureOptions {
+        max_depth: if a.max_depth > 0 { a.max_depth } else { base.max_depth },
+        max_files: if a.max_files > 0 { a.max_files } else { base.max_files },
+        include_unmatched_calls: !a.exact_calls,
+    }
+}
+
+priv fn cmd_index(a: IndexCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let start_ns = std.sys.Clock.now()
+    let res = sightline.index.index_repo(a.repo, a.db, resolve_limits(a.max_files, a.max_file_bytes, a.max_dir_depth)) catch {
+        err => return fail_msg("index_failed: ${err}"),
+    }
+    let (elapsed_ms, ts_ms) = elapsed_and_ts(start_ns)
+    let files_total = res.graph.files.len()
+    let symbols_total = res.graph.symbol_count()
+    sightline.telemetry.emit_sightline_metrics(tel_cfg, [
+        sightline.telemetry.metric_index_ms(elapsed_ms, ts_ms),
+        sightline.telemetry.metric_files_indexed(files_total, ts_ms),
+        sightline.telemetry.metric_symbols_total(symbols_total, ts_ms),
+    ])
+    write_json(CliIndexOutput {
+        db_path: a.db.clone(), elapsed_ms, files_total, symbols_total,
+        files_parsed: res.files_parsed, cache_hits: res.cache_hits, files_removed: res.files_removed,
+    })
+}
+
+priv fn cmd_query(a: QueryCmdArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res = sightline.index.index_repo(a.repo, a.db, sightline.index.IndexLimits.default()) catch { err => return fail_msg("index_failed: ${err}") }
+    let limit = if a.limit == 0 { DEFAULT_QUERY_LIMIT } else if a.limit > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { a.limit }
+    let matches: Vec<str> = []; let truncated = false
+    for i in 0..res.graph.files.len() {
+        let f = res.graph.files[i]
+        if !a.path.is_empty() && f.path != a.path { continue }
+        for j in 0..f.symbols.len() {
+            let s = f.symbols[j]
+            let hit = if a.name.is_empty() { !a.path.is_empty() || s.visibility == .Public }
+                else { s.name == a.name || s.qualified_name == a.name || s.name.contains(a.name) || s.qualified_name.contains(a.name) }
+            if !hit { continue }
+            if matches.len() >= limit { truncated = true; break }
+            matches.push(s.id.value.clone())
+        }
+        if truncated { break }
+    }
+    write_json(QuerySummary {
+        files: res.graph.files.len(), symbols: res.graph.symbol_count(),
+        imports: res.graph.import_count(), calls: res.graph.call_count(), matches, truncated,
+    })
+}
+
+priv fn cmd_closure(a: ScopeCmdArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res = sightline.index.index_repo(a.repo, a.db, sightline.index.IndexLimits.default()) catch { err => return fail_msg("index_failed: ${err}") }
+    let closure = sightline.analysis.compute_impact_closure(res.graph, a.seeds, scope_opts(a)) catch { err => return fail_msg("closure_failed: ${err}") }
+    write_json(closure)
+}
+
+priv fn cmd_capsule(a: CapsuleCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let res = sightline.index.index_repo(a.repo, a.db, sightline.index.IndexLimits.default()) catch { err => return fail_msg("index_failed: ${err}") }
+    let closure = sightline.analysis.compute_impact_closure(res.graph, a.owned, sightline.analysis.ClosureOptions.default()) catch { err => return fail_msg("closure_failed: ${err}") }
+    let req = sightline.analysis.CapsuleRequest { task_id: a.task_id, tree_sha: a.tree_sha.clone(), owned_files: a.owned.clone(), budget_bytes: a.budget_bytes }
+    let cap = sightline.analysis.build_signature_capsule(res.graph, closure, req) catch { err => return fail_msg("capsule_failed: ${err}") }
+    let (_, ts_ms) = elapsed_and_ts(0)
+    sightline.telemetry.emit_sightline_metrics(tel_cfg, [sightline.telemetry.metric_capsule_bytes(cap.serialised_bytes, ts_ms)])
+    write_line("${sightline.analysis.serialise_capsule(cap)}\n")
+}
+
+priv fn cmd_tests(a: ScopeCmdArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res = sightline.index.index_repo(a.repo, a.db, sightline.index.IndexLimits.default()) catch { err => return fail_msg("index_failed: ${err}") }
+    let closure = sightline.analysis.compute_impact_closure(res.graph, a.seeds, scope_opts(a)) catch { err => return fail_msg("closure_failed: ${err}") }
+    write_json(sightline.analysis.select_affected_tests(res.graph, closure))
+}
+
+priv fn load_target(target: str, db_path: str) -> (sightline.model.RepoGraph, Vec<sightline.analysis.SourceFile>) needs { std.sys.Fs } fails { LoadErr } {
+    let limits = sightline.index.IndexLimits.default()
+    let res = sightline.index.index_repo(target, db_path, limits) catch { err => fail LoadErr { msg: "index_failed: ${err}" } }
+    let sources: Vec<sightline.analysis.SourceFile> = []
+    for i in 0..res.graph.files.len() {
+        let rel = res.graph.files[i].path
+        let bytes = sightline.index.read_confined_file(target, rel, limits.max_file_bytes) catch { _ => fail LoadErr { msg: "read_source_failed: ${rel}" } }
+        let content = std.text.from_utf8_slice(bytes) catch { _ => fail LoadErr { msg: "utf8_failed: ${rel}" } }
+        sources.push(sightline.analysis.SourceFile { path: rel.clone(), content })
+    }
+    (res.graph, sources)
+}
+
+priv fn cmd_contract(a: ContractCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let before_db = if a.db == ":memory:" { ":memory:" } else { "${a.db}.before" }
+    let after_db = if a.db == ":memory:" { ":memory:" } else { "${a.db}.after" }
+    let (bg, bs) = load_target(a.before, before_db) catch { e => return fail_msg(e.msg) }
+    let (ag, a_src) = load_target(a.after, after_db) catch { e => return fail_msg(e.msg) }
+    let policy = sightline.analysis.ContractPolicy {
+        allow_effect_escalation: a.allow_effect_escalation, allow_export_break: a.allow_export_break,
+        allow_test_removal: a.allow_test_removal, allowed_new_needs: [], allowed_new_fails: [],
+    }
+    let start_ns = std.sys.Clock.now()
+    let report = sightline.analysis.verify_change_contract(bg, ag, bs, a_src, policy) catch { err => return fail_msg("contract_failed: ${err}") }
+    let (elapsed_ms, ts_ms) = elapsed_and_ts(start_ns)
+    sightline.telemetry.emit_sightline_metrics(tel_cfg, [
+        sightline.telemetry.metric_contract_ms(elapsed_ms, ts_ms),
+        sightline.telemetry.metric_contract_violations_total(report.violations.len(), ts_ms),
+    ])
+    let passed = report.passed
+    let rc = write_json(CliContractOutput { elapsed_ms, report })
+    if rc != 0u8 { return rc }
+    if passed { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_daemon(a: DaemonCmdArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let res = sightline.index.index_repo(a.repo, a.db, sightline.index.IndexLimits.default()) catch { err => return fail_msg("index_failed: ${err}") }
+    let uid = sightline.server.detect_current_uid() catch { err => return fail_msg("peer_auth_failed: ${err}") }
+    let cfg = sightline.server.DaemonConfig.with_max_connections(sightline.server.DaemonConfig.new(a.socket, uid, a.max_frame_bytes), a.max_connections)
+    let box = sightline.server.LiveDaemonState.bind(cfg) catch { err => return fail_msg("daemon_bind_failed: ${err}") }
+    let handler = sightline.server.GraphQueryHandler.new(res.graph)
+    let serve_res = try { provide { sightline.server.LiveDaemonTransport(box) } { sightline.server.serve_daemon(cfg, mut handler)? } }
+    sightline.server.LiveDaemonState.release(move box)
+    let stats = match serve_res { .Ok(s) => s, .Err(err) => return fail_msg("daemon_failed: ${err}") }
+    write_json(CliDaemonOutput {
+        accepted: stats.accepted, handled: stats.handled, auth_rejected: stats.auth_rejected,
+        frame_rejected: stats.frame_rejected, io_errors: stats.io_errors,
+        epipe_or_reset_errors: stats.epipe_or_reset_errors, accept_errors: stats.accept_errors,
+    })
+}
+
+priv fn cmd_mcp(a: McpCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = sightline.server.McpServerConfig {
+        index_limits: resolve_limits(a.max_files, a.max_file_bytes, a.max_dir_depth),
+        ..sightline.server.McpServerConfig.default().with_max_message_bytes(a.max_message_bytes).with_telemetry(tel_cfg.clone()),
+    }
+    let _ = sightline.server.serve_mcp_stdio_default(cfg) catch { err => return fail_msg("mcp_failed: ${err}") }
+    0u8
+}
+
+priv fn cmd_doctor(a: DoctorCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let repo_root_ok = (try { sightline.index.canonicalise_root(a.repo)? }).is_ok()
+    let tel_ok = if tel_cfg.enabled { sightline.telemetry.check_uds_parent_0700(tel_cfg.socket_path) } else { false }
+    let limits = sightline.index.IndexLimits.default()
+    write_json(DoctorReport {
+        version: version_banner(), repo_root: a.repo.clone(), repo_root_ok, db_path: a.db.clone(),
+        telemetry_enabled: tel_cfg.enabled, telemetry_socket: tel_cfg.socket_path.clone(), telemetry_socket_ok: tel_ok,
+        supported_languages: ["blood", "rust", "go", "typescript", "python"],
+        limits: DoctorLimits {
+            max_files: limits.max_files, max_file_bytes: limits.max_file_bytes,
+            max_dir_depth: limits.max_dir_depth, default_capsule_bytes: sightline.analysis.DEFAULT_CAPSULE_BUDGET_BYTES,
+        },
+    })
 }

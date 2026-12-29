@@ -1,7 +1,187 @@
-/// Bootstrap smoke tests for Sightline.
+/// Deterministic unit and integration tests for Sightline CLI (`src/main.blood`).
+/// Uses `TempDir`, `Stdio.Capture`, and `Clock.Test`; zero wall-clock sleeps,
+/// zero timing assertions, zero live sockets, zero `pub` items.
 namespace sightline
 
-test "sightline version banner is non-empty" {
+fn create_sample_repo(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_dir = "${dir}/src"
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.write(
+        "${src_dir}/lib.blood",
+        std.bytes.of_str("namespace demo\npub fn add(a: u64, b: u64) -> u64 { a + b }\n"),
+    )?
+    std.sys.Fs.write(
+        "${src_dir}/caller.blood",
+        std.bytes.of_str("namespace demo\npub fn double(x: u64) -> u64 { add(x, x) }\n"),
+    )?
+    std.sys.Fs.write(
+        "${src_dir}/lib_tests.blood",
+        std.bytes.of_str("namespace demo\ntest \"adds\" { assert(add(1, 2) == 3) }\n"),
+    )?
+}
+
+test "sightline version banner and usage list all nine subcommands" {
     let b = version_banner()
     assert(b.len() > 0 && b.contains("sightline"))
+    let u = usage_text()
+    assert(u.contains("index") && u.contains("query") && u.contains("closure"))
+    assert(u.contains("capsule") && u.contains("tests") && u.contains("contract"))
+    assert(u.contains("daemon") && u.contains("mcp") && u.contains("doctor"))
+    assert(u.contains("--telltale-uds") && u.contains("--no-telltale"))
+}
+
+test "strip_telemetry_flags removes telemetry flags before double-dash only" {
+    let stripped = strip_telemetry_flags([
+        "--telltale-uds", "/tmp/t.sock", "index", "--no-telltale",
+        "--telltale-uds=/tmp/u.sock", "--", "--no-telltale",
+    ])
+    assert(stripped.len() == 2)
+    assert(stripped[0] == "index")
+    assert(stripped[1] == "--no-telltale")
+}
+
+test "parse_cli parses all nine subcommands and rejects invalid flags" {
+    assert((parse_cli([])?) == .Help)
+    assert((parse_cli(["--help"])?) == .Help)
+    assert((parse_cli(["-V"])?) == .Version)
+    assert((parse_cli(["--no-telltale", "index", "--repo", "r", "--db", "d", "--max-files", "10"])?)
+        == .Index(IndexCmdArgs { repo: "r", db: "d", max_files: 10, max_file_bytes: 0, max_dir_depth: 0 }))
+    assert((parse_cli(["query", "--name", "add", "--limit", "5"])?)
+        == .Query(QueryCmdArgs { repo: ".", db: DEFAULT_DB_PATH, name: "add", path: "", limit: 5 }))
+    assert((parse_cli(["closure", "--seed", "src/a.blood", "--exact-calls", "--max-depth", "4"])?)
+        == .Closure(ScopeCmdArgs { repo: ".", db: DEFAULT_DB_PATH, seeds: ["src/a.blood"], max_depth: 4, max_files: 0, exact_calls: true }))
+    assert((parse_cli(["capsule", "--own", "src/a.blood", "--task-id", "7", "--budget", "1024"])?)
+        == .Capsule(CapsuleCmdArgs { repo: ".", db: DEFAULT_DB_PATH, owned: ["src/a.blood"], task_id: 7, tree_sha: "", budget_bytes: 1024 }))
+    assert((parse_cli(["tests", "src/a.blood"])?)
+        == .Tests(ScopeCmdArgs { repo: ".", db: DEFAULT_DB_PATH, seeds: ["src/a.blood"], max_depth: 0, max_files: 0, exact_calls: false }))
+    assert((parse_cli(["contract", "--before", "b", "--after", "a", "--allow-export-break"])?)
+        == .Contract(ContractCmdArgs {
+            before: "b", after: "a", db: DEFAULT_DB_PATH,
+            allow_effect_escalation: false, allow_export_break: true, allow_test_removal: false,
+        }))
+    assert((parse_cli(["daemon", "--socket", "/tmp/d.sock", "--max-connections", "3"])?)
+        == .Daemon(DaemonCmdArgs { socket: "/tmp/d.sock", repo: ".", db: DEFAULT_DB_PATH, max_frame_bytes: 0, max_connections: 3 }))
+    assert((parse_cli(["mcp", "--max-message-bytes", "4096"])?)
+        == .Mcp(McpCmdArgs { max_message_bytes: 4096, max_files: 0, max_file_bytes: 0, max_dir_depth: 0 }))
+    assert((parse_cli(["doctor", "--repo", "r"])?)
+        == .Doctor(DoctorCmdArgs { repo: "r", db: DEFAULT_DB_PATH }))
+
+    assert((try { parse_cli(["bogus"])? }).is_err())
+    assert((try { parse_cli(["index", "--repo"])? }).is_err())
+    assert((try { parse_cli(["index", "--max-files", "abc"])? }).is_err())
+    assert((try { parse_cli(["closure"])? }).is_err())
+    assert((try { parse_cli(["contract", "--before", "b"])? }).is_err())
+    assert((try { parse_cli(["contract", "--before", "a.json", "--after", "b.json"])? }).is_err())
+    assert((try { parse_cli(["contract", "--before", "a.json", "--after", "after"])? }).is_err())
+    assert((try { parse_cli(["contract", "--before", "before", "--after", "b.json"])? }).is_err())
+    assert((try { parse_cli(["daemon"])? }).is_err())
+    assert((try { parse_cli(["doctor", "--nope"])? }).is_err())
+}
+
+test "run_cli executes index query closure capsule tests doctor and mcp end to end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "cli")?
+        defer { let _ = try tmp.close() }
+        let repo = "${tmp.path()}/repo"
+        let db = "${tmp.path()}/idx.db"
+        create_sample_repo(repo)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.set_step(std.time.millis(3))
+            assert(run_cli(["--no-telltale", "--version"]) == 0u8)
+            assert(run_cli(["--no-telltale", "index", "--repo", repo.clone(), "--db", db.clone()]) == 0u8)
+            assert(run_cli(["--no-telltale", "query", "--repo", repo.clone(), "--db", db.clone(), "--name", "add"]) == 0u8)
+            assert(run_cli(["--no-telltale", "closure", "--repo", repo.clone(), "--db", db.clone(), "--seed", "src/lib.blood"]) == 0u8)
+            assert(run_cli(["--no-telltale", "capsule", "--repo", repo.clone(), "--db", db.clone(), "--own", "src/lib.blood", "--task-id", "10", "--budget", "1024"]) == 0u8)
+            assert(run_cli(["--no-telltale", "tests", "--repo", repo.clone(), "--db", db.clone(), "--seed", "src/lib.blood"]) == 0u8)
+            assert(run_cli(["--no-telltale", "doctor", "--repo", repo.clone(), "--db", db.clone()]) == 0u8)
+            assert(run_cli(["--no-telltale", "mcp"]) == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(out.contains("sightline 0.1.0"))
+            assert(out.contains("\"files_total\":3"))
+            assert(out.contains("\"matches\":["))
+            assert(out.contains("\"impacted_files\""))
+            assert(out.contains("\"serialised_bytes\":"))
+            assert(out.contains("\"test_files\""))
+            assert(out.contains("src/lib_tests.blood"))
+            assert(out.contains("\"supported_languages\""))
+            assert(out.contains("\"telemetry_enabled\":false"))
+        }
+    }
+}
+
+test "run_cli contract passes on identical repos and fails closed on escalation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "cli-ct")?
+        defer { let _ = try tmp.close() }
+        let before_dir = "${tmp.path()}/before"
+        let after_dir = "${tmp.path()}/after"
+        let db = "${tmp.path()}/ct.db"
+        create_sample_repo(before_dir)?
+        create_sample_repo(after_dir)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            assert(run_cli(["--no-telltale", "contract", "--before", before_dir.clone(), "--after", after_dir.clone(), "--db", db.clone()]) == 0u8)
+            std.sys.Fs.write(
+                "${after_dir}/src/lib.blood",
+                std.bytes.of_str("namespace demo\npub fn add(a: u64, b: u64) -> u64 needs { std.sys.Net } { a + b }\n"),
+            )?
+            assert(run_cli(["--no-telltale", "contract", "--before", before_dir, "--after", after_dir, "--db", db]) == 1u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(out.contains("\"passed\":true"))
+            assert(out.contains("\"passed\":false"))
+            assert(out.contains("EffectEscalation"))
+        }
+    }
+}
+
+test "run_cli contract rejects json graph inputs and scans directory sources for secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "cli-ct-json")?
+        defer { let _ = try tmp.close() }
+        let before_dir = "${tmp.path()}/before"
+        let after_dir = "${tmp.path()}/after"
+        let before_json = "${tmp.path()}/a.json"
+        let after_json = "${tmp.path()}/b.json"
+        let db = "${tmp.path()}/ct.db"
+        create_sample_repo(before_dir)?
+        create_sample_repo(after_dir)?
+        let empty_graph = std.json.encode(sightline.model.RepoGraph.empty())
+        std.sys.Fs.write(before_json, std.bytes.of_str(empty_graph.clone()))?
+        std.sys.Fs.write(after_json, std.bytes.of_str(empty_graph))?
+        let pfx = "${"sk"}-"
+        let probe_val = "${pfx}${"0123456789abcd"}"
+        let bad_src = "namespace demo\npub fn add(a: u64, b: u64) -> u64 { let x = \"${probe_val}\"; let _ = x; a + b }\n"
+        std.sys.Fs.write("${after_dir}/src/lib.blood", std.bytes.of_str(bad_src))?
+
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            assert(run_cli(["--no-telltale", "contract", "--before", before_json.clone(), "--after", after_json.clone(), "--db", db.clone()]) == 2u8)
+            assert(run_cli(["--no-telltale", "contract", "--before", before_dir.clone(), "--after", after_json, "--db", db.clone()]) == 2u8)
+            assert(run_cli(["--no-telltale", "contract", "--before", before_json, "--after", after_dir.clone(), "--db", db.clone()]) == 2u8)
+            assert(run_cli(["--no-telltale", "contract", "--before", before_dir, "--after", after_dir, "--db", db]) == 1u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert(err.contains("ContractRequiresDirectory"))
+            assert(out.contains("\"passed\":false"))
+            assert(out.contains("HardcodedSecret"))
+        }
+    }
+}
+
+test "run_cli rejects unknown command and insecure daemon socket path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "cli-err")?
+        defer { let _ = try tmp.close() }
+        let repo = "${tmp.path()}/repo"
+        let db = "${tmp.path()}/idx.db"
+        create_sample_repo(repo)?
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            assert(run_cli(["unknown-verb"]) == 2u8)
+            assert(run_cli(["--telltale-uds", "/tmp/nonexistent-sightline.sock", "doctor", "--repo", repo.clone(), "--db", db.clone()]) == 0u8)
+            assert(run_cli(["daemon", "--socket", "relative.sock", "--repo", repo, "--db", db]) == 1u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(out.contains("\"telemetry_enabled\":true"))
+            assert(out.contains("\"telemetry_socket_ok\":false"))
+        }
+    }
 }
