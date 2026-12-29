@@ -1,0 +1,7 @@
+/// Bootstrap smoke tests for Sightline.
+namespace sightline
+
+test "sightline version banner is non-empty" {
+    let b = version_banner()
+    assert(b.len() > 0 && b.contains("sightline"))
+}

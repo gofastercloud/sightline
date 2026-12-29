@@ -1,0 +1,12 @@
+/// Sightline — Polyglot AST Symbol-Graph & Contract Engine.
+namespace sightline
+
+/// Returns the canonical version banner for Sightline.
+pub fn version_banner() -> str {
+    "sightline 0.1.0"
+}
+
+/// CLI entrypoint.
+pub fn main() needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${version_banner()}\n") catch { _ => {} }
+}

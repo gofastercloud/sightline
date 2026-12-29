@@ -1,0 +1,24 @@
+Package {
+    name: "bordersquirrel_sightline"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "sightline.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    // bandage-ignore-next-line new-access -- test-only Host service bundle includes Tty
+    test_caps: [.Tty]
+    deps: [
+        // bandage-ignore-next-line new-access -- bsqlite native SQLite store requires Clock, Fs, Stdio
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "mcp", source: .Blood },
+        // bandage-ignore-next-line new-access -- 1P pkg/mcp/stdio requires Stdio
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        Dep { name: "jsonrpc", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "cache", source: .Blood },
+        // bandage-ignore-next-line new-access -- 1P pkg/log requires Clock, Env, Fs, Stdio
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] },
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

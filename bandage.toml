@@ -1,0 +1,27 @@
+# Sightline architecture, boundary, anti-slop, and capability rules.
+# Staged 1P Blood 0.0.25 packages pinned ahead of module wiring; remove each once imported.
+ignore_dependencies = ["bsqlite", "mcp", "mcp.stdio", "jsonrpc", "yaml", "cache", "log", "verify"]
+
+layers = [
+    "sightline.main",
+    "sightline.server",
+    "sightline.telemetry",
+    "sightline.analysis",
+    "sightline.index",
+    "sightline.parser",
+    "sightline.model",
+]
+
+[rules]
+unused-variant = "error"
+duplicate-function = "error"
+untested-change = "warn"
+new-access = "error"
+unused-file = "warn"
+unused-function = "warn"
+unused-type = "warn"
+unused-const = "warn"
+test-only-definition = "warn"
+
+[complexity]
+max = 25

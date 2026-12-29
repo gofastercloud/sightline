@@ -1,0 +1,11 @@
+.jugular/
+target/
+.blood/
+dist/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.DS_Store
+sightline

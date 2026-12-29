@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+blood check
+bandage
+blood test
