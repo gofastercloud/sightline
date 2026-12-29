@@ -63,10 +63,10 @@ Sightline invokes zero shell commands, zero external parsers, and zero subproces
 - Enforces strict `sightline_*` lowercase ASCII names, bounded labels, and `0700` parent directory validation before dispatch.
 - Silently ignores telemetry errors so observability outages never block or crash CLI/MCP workflows.
 
-## Known Platform & Toolchain Limitations (Blood `0.0.25`)
+## Known Platform & Toolchain Limitations (Blood `0.0.26`)
 
 - **Parent directory UID check:** `std.sys.Fs.lstat` exposes `kind` and `mode` only (not `st_uid`). Sightline enforces strict non-symlink `0700` mode checks and relies on `std.sys.Unix.listen_with_mode` and kernel peer UID checks rather than shelling out to `/usr/bin/stat`.
-- **Non-blocking UDS client connect:** Blood `0.0.25` `std.sys.Unix` provides blocking `connect(path)` without a non-blocking deadline handshake. To prevent indefinite hangs on a full listener backlog, `BoundedUnixTransport` intentionally fails closed with `TransportUnavailable` rather than issuing a blocking connect. Replace this stub once non-blocking UDS lands in the standard library.
+- **Non-blocking UDS client connect:** Blood `0.0.26` `std.sys.Unix.connect(path)` exposes no non-blocking connect flag (`SOCK_NONBLOCK`). The pure `BoundedUnixTransport` unit-test stub intentionally fails closed with `TransportUnavailable` without performing socket I/O. Production CLI telemetry in `src/telemetry/telltale_uds.blood` calls `std.sys.Unix.connect(socket_path)` and immediately enables `std.sys.Net.set_nonblocking(fd, true)`, bounding all subsequent writes and reads with `std.sys.Poll` under a monotonic deadline.
 
 ## Reporting Vulnerabilities
 

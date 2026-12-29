@@ -1,6 +1,6 @@
 # Sightline Architecture
 
-Sightline is a pure Blood (`0.0.25`) polyglot AST symbol-graph and change-contract engine designed around strict layering, immutable canonical data structures, deterministic output, and fail-closed security boundaries.
+Sightline is a pure Blood (`0.0.26`) polyglot AST symbol-graph and change-contract engine designed around strict layering, immutable canonical data structures, deterministic output, and fail-closed security boundaries.
 
 ## Layer Ordering
 
@@ -9,7 +9,7 @@ Enforced by `bandage.toml`:
 ```mermaid
 flowchart TD
     Main["sightline (src/main.blood)"] --> Server["sightline.server (uds_daemon, mcp_server)"]
-    Main --> Telemetry["sightline.telemetry (telltale)"]
+    Main --> Telemetry["sightline.telemetry (telltale, telltale_uds)"]
     Main --> Analysis["sightline.analysis (closure, capsule, contract)"]
     Main --> Index["sightline.index (store)"]
     Server --> Telemetry
@@ -34,7 +34,7 @@ Every dependency points strictly downward. No lower layer imports a higher layer
 
 ### 2. Bounded Polyglot Extractors (`src/parser/`)
 
-- `blood.blood` — comment/string-aware Blood `0.0.25` parser extracting namespaces, visibility, algebraic `needs`/`fails` effects, declarations, `test "..."` blocks, imports, and call sites.
+- `blood.blood` — comment/string-aware Blood `0.0.26` parser extracting namespaces, visibility, algebraic `needs`/`fails` effects, declarations, `test "..."` blocks, imports, and call sites.
 - `polyglot_systems.blood` — Rust and Go extractors handling visibility, types/traits/interfaces, imports, calls, `#[test]`, and `func Test*`.
 - `polyglot_script.blood` — TypeScript/JavaScript and Python extractors handling comments, template/triple-quoted strings, docstrings, exports/imports, calls, `describe`/`it`/`test`, and `def test_*`.
 - All parsers construct canonical `FileIndex` values through `sightline.model`, guaranteeing identical IR invariants across every language.
@@ -56,11 +56,11 @@ Every dependency points strictly downward. No lower layer imports a higher layer
   - Test monotonicity (removed tests and dropped assertion counts).
   - Comment-, string-, raw-string-, and lifetime-aware secret taint scanning that separates production literals from synthetic test fixtures while failing closed at `MAX_FINDINGS_PER_FILE = 256`.
 
-### 5. Optional Telemetry (`src/telemetry/telltale.blood`)
+### 5. Optional Telemetry (`src/telemetry/telltale.blood`, `src/telemetry/telltale_uds.blood`)
 
 - Resolves configuration with precedence `--no-telltale` > `--telltale-uds` > `TELLTALE_UDS` > `$XDG_RUNTIME_DIR/telltale.sock`.
 - Enforces the `sightline_` metric namespace, label validation, payload caps (`64 KiB`), and `0700` parent directory checks.
-- Isolates socket I/O behind the `TelltaleTransport` trait so tests inject deterministic spies and production degrades silently when unavailable.
+- Isolates socket I/O behind the `TelltaleTransport` trait so tests inject deterministic spies, while `telltale_uds.blood` handles live production CLI emission over UDS (`std.sys.Unix.connect` followed by `set_nonblocking(fd, true)` and `std.sys.Poll`-bounded write/read/close) and degrades silently when unavailable.
 
 ### 6. Local Servers (`src/server/`)
 
@@ -74,7 +74,7 @@ Every dependency points strictly downward. No lower layer imports a higher layer
 
 ## First-Party Dependencies
 
-Declared in `package.blood` (Blood `0.0.25`): `bsqlite`, `mcp`, `mcp.stdio`, `jsonrpc`, `yaml`, `cache`, `log`, and test-only `verify`.
+Declared in `package.blood` (Blood `0.0.26`): `bsqlite`, `mcp`, `mcp.stdio`, `jsonrpc`, `yaml`, `cache`, `log`, and test-only `verify`.
 
 ## Deterministic Testing
 

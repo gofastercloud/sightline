@@ -1,0 +1,159 @@
+/// Regression tests ensuring Sightline documentation, skill, config, and source
+/// files stay free of residual legacy project names (while allowing the
+/// first-party `bsqlite` Blood package and hex digests). Zero `pub` items,
+/// zero wall-clock sleeps, and zero timing assertions.
+namespace sightline
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+fn matches_ci_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() { return false }
+    for j in 0..needle.len() {
+        if lower_ascii(hay[pos + j]) != lower_ascii(needle[j]) { return false }
+    }
+    true
+}
+
+fn legacy_bsq_term() -> str { "${"b"}${"sq"}" }
+fn legacy_pacemaker_term() -> str { "${"pace"}${"maker"}" }
+fn legacy_wasmshark_term() -> str { "${"wasm"}${"shark"}" }
+fn legacy_bdd_term() -> str { "${"b"}${"dd"}" }
+
+/// Returns the first residual legacy name matched in `bytes`, or `""` when clean.
+/// Matches `pacemaker` and `wasmshark` as case-insensitive substrings, `bdd` on
+/// ASCII word boundaries (avoiding hex digest false positives), and `bsq` at a
+/// leading word boundary unless immediately followed by `lite` (`bsqlite`).
+fn find_legacy_match(bytes: [u8]) -> str {
+    let bsq_str = legacy_bsq_term()
+    let pacemaker_str = legacy_pacemaker_term()
+    let wasmshark_str = legacy_wasmshark_term()
+    let bdd_str = legacy_bdd_term()
+    let lite_str = "lite"
+
+    let bsq_b: [u8] = bsq_str
+    let pacemaker_b: [u8] = pacemaker_str
+    let wasmshark_b: [u8] = wasmshark_str
+    let bdd_b: [u8] = bdd_str
+    let lite_b: [u8] = lite_str
+
+    for i in 0..bytes.len() {
+        if matches_ci_at(bytes, i, pacemaker_b) { return pacemaker_str }
+        if matches_ci_at(bytes, i, wasmshark_b) { return wasmshark_str }
+        let at_word_start = i == 0 || !is_ascii_alnum(bytes[i - 1])
+        if at_word_start && matches_ci_at(bytes, i, bsq_b) && !matches_ci_at(bytes, i + 3, lite_b) {
+            return bsq_str
+        }
+        let at_bdd_end = i + 3 >= bytes.len() || !is_ascii_alnum(bytes[i + 3])
+        if at_word_start && at_bdd_end && matches_ci_at(bytes, i, bdd_b) {
+            return bdd_str
+        }
+    }
+    ""
+}
+
+fn should_skip_audit_dir(name: str) -> bool {
+    name == "." || name == ".." || name == ".git" || name == ".jugular"
+        || name == ".sightline" || name == "target" || name == "node_modules"
+        || name == "__pycache__"
+}
+
+fn collect_audit_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if should_skip_audit_dir(name) { continue }
+        let path = "${dir}/${name}"
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind == .Symlink { continue }
+        if st.kind == .Dir {
+            collect_audit_files(path, mut out)?
+            continue
+        }
+        if st.kind != .File { continue }
+        if path == "src/legacy_name_audit_tests.blood" { continue }
+        out.push(path)
+    }
+}
+
+test "legacy name matcher catches legacy variants and allows bsqlite and hex digests" {
+    let bsq_term = legacy_bsq_term()
+    let pacemaker_term = legacy_pacemaker_term()
+    let wasmshark_term = legacy_wasmshark_term()
+    let bdd_term = legacy_bdd_term()
+
+    // Positive detections across casing and delimiters.
+    assert(find_legacy_match(pacemaker_term) == pacemaker_term)
+    assert(find_legacy_match("PaceMakerDaemon") == pacemaker_term)
+    assert(find_legacy_match("foo_${pacemaker_term}_bar") == pacemaker_term)
+
+    assert(find_legacy_match(wasmshark_term) == wasmshark_term)
+    assert(find_legacy_match("WasmShark") == wasmshark_term)
+    assert(find_legacy_match("use-${wasmshark_term}") == wasmshark_term)
+
+    assert(find_legacy_match(bsq_term) == bsq_term)
+    assert(find_legacy_match("${"B"}${"SQ"}") == bsq_term)
+    assert(find_legacy_match("pkg/${bsq_term}") == bsq_term)
+    assert(find_legacy_match("${bsq_term}_store") == bsq_term)
+    assert(find_legacy_match("${bsq_term}-cli") == bsq_term)
+    assert(find_legacy_match("${bsq_term}Client") == bsq_term)
+    assert(find_legacy_match("my_${bsq_term}") == bsq_term)
+
+    assert(find_legacy_match(bdd_term) == bdd_term)
+    assert(find_legacy_match("${"B"}${"DD"}") == bdd_term)
+    assert(find_legacy_match("${bdd_term}_runner") == bdd_term)
+    assert(find_legacy_match("${bdd_term}-spec") == bdd_term)
+    assert(find_legacy_match("docs/${bdd_term}.md") == bdd_term)
+
+    // Allowed legitimate terms and digests.
+    assert(find_legacy_match("bsqlite") == "")
+    assert(find_legacy_match("pkg/bsqlite") == "")
+    assert(find_legacy_match("bsqlite.Database.open_rw") == "")
+    assert(find_legacy_match("BSQLITE_MODE") == "")
+    assert(find_legacy_match("sha256:a1bdd3f09c44") == "")
+    assert(find_legacy_match("Sightline polyglot AST engine") == "")
+}
+
+test "legacy name audit passes across Sightline docs skill config and sources" {
+    provide { std.sys.Host } {
+        let required_files: Vec<str> = [
+            "README.md",
+            "ARCHITECTURE.md",
+            "SECURITY.md",
+            "SPEC.md",
+            "AGENTS.md",
+            "skills/sightline/SKILL.md",
+            "package.blood",
+            "bandage.toml",
+            "blood-lint.json",
+        ]
+        let paths: Vec<str> = []
+        for i in 0..required_files.len() {
+            let p = required_files[i]
+            let content = std.sys.Fs.read(p)?
+            assert(content.len() > 0)
+            paths.push(p.clone())
+        }
+        collect_audit_files("src", mut paths)?
+        collect_audit_files("benchmarks", mut paths)?
+
+        let violations: Vec<str> = []
+        for i in 0..paths.len() {
+            let p = paths[i]
+            let bytes = std.sys.Fs.read(p)?
+            let hit = find_legacy_match(bytes)
+            if hit.len() > 0 {
+                violations.push("${p}: ${hit}")
+            }
+        }
+        assert(paths.len() >= 15)
+        assert(violations.len() == 0)
+    }
+}
