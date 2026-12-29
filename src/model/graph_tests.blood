@@ -1,0 +1,259 @@
+/// Unit tests for the polyglot symbol-graph IR in `sightline.model`.
+namespace sightline.model
+
+fn sample_sym(
+    lang: Language,
+    path: str,
+    name: str,
+    kind: SymbolKind,
+    vis: Visibility,
+    start_line: u64,
+    end_line: u64,
+    needs: Vec<str>,
+    fails: Vec<str>,
+) -> SymbolNode fails { GraphError } {
+    let id = SymbolId.for_symbol(lang, path, name, start_line)?
+    SymbolNode {
+        id: id,
+        name: name.clone(),
+        qualified_name: "mod.${name}",
+        kind: kind,
+        visibility: vis,
+        language: lang,
+        path: path.clone(),
+        start_line: start_line,
+        end_line: end_line,
+        signature: "fn ${name}()",
+        effects: EffectSet { needs: needs.clone(), fails: fails.clone() },
+        fields: [],
+        doc: "Summary for ${name}",
+        body_hash: "abc123",
+    }
+}
+
+fn sample_file(
+    path: str,
+    lang: Language,
+    symbols: Vec<SymbolNode>,
+    imports: Vec<ImportEdge>,
+    calls: Vec<CallEdge>,
+) -> FileIndex {
+    FileIndex {
+        path: path.clone(),
+        language: lang,
+        content_hash: "deadbeef",
+        byte_len: 128,
+        line_count: 20,
+        symbols: symbols.clone(),
+        imports: imports.clone(),
+        calls: calls.clone(),
+    }
+}
+
+fn expect_err(res: Result<bool, GraphError>, want: GraphError) {
+    match res {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == want),
+    }
+}
+
+test "language mapping covers all five supported languages" {
+    assert(Language.as_str(.Blood) == "blood")
+    assert(Language.as_str(.Rust) == "rust")
+    assert(Language.as_str(.Go) == "go")
+    assert(Language.as_str(.TypeScript) == "typescript")
+    assert(Language.as_str(.Python) == "python")
+    assert(Language.from_extension(".blood") == .Some(.Blood))
+    assert(Language.from_extension("rs") == .Some(.Rust))
+    assert(Language.from_extension(".go") == .Some(.Go))
+    assert(Language.from_extension(".tsx") == .Some(.TypeScript))
+    assert(Language.from_extension(".mjs") == .Some(.TypeScript))
+    assert(Language.from_extension(".pyi") == .Some(.Python))
+    assert(Language.from_extension(".java") == .None)
+    assert(Language.from_path("src/model/graph.blood") == .Some(.Blood))
+    assert(Language.from_path("dir.v1/noext") == .None)
+}
+
+test "symbol kind and visibility helpers cover all variants" {
+    let kinds: Vec<SymbolKind> = [
+        .Function, .Method, .Struct, .Enum, .Trait, .Interface,
+        .Impl, .TypeAlias, .Const, .Module, .Service, .Test,
+    ]
+    assert(kinds.len() == 12)
+    assert(SymbolKind.is_test(.Test))
+    assert(!SymbolKind.is_test(.Function))
+    assert(Visibility.is_exported(.Public))
+    assert(!Visibility.is_exported(.Internal))
+    assert(!Visibility.is_exported(.Private))
+    assert(Visibility.rank(.Private) < Visibility.rank(.Internal))
+    assert(Visibility.rank(.Internal) < Visibility.rank(.Public))
+}
+
+test "symbol id normalises paths and rejects unsafe values" {
+    let ok = try {
+        let id = SymbolId.for_symbol(.Blood, "./src//model/./graph.blood", "RepoGraph", 10)?
+        assert(id.value == "blood:src/model/graph.blood:RepoGraph:10")
+    } catch { _ => assert(false) }
+    let _ = ok
+    expect_err(try { let _ = SymbolId.new("")?; true }, .EmptyValue)
+    expect_err(try { let _ = SymbolId.for_symbol(.Rust, "../sample.rs", "f", 1)?; true }, .InvalidPath)
+    expect_err(try { let _ = SymbolId.for_symbol(.Go, "/etc/hosts", "f", 1)?; true }, .InvalidPath)
+    expect_err(try { let _ = SymbolId.for_symbol(.Python, "a\\b.py", "f", 1)?; true }, .InvalidPath)
+    let ctl = std.text.from_scalar(0x07)
+    expect_err(try { let _ = SymbolId.new("bad${ctl}id")?; true }, .InvalidControlChar)
+    let long_val = std.text.repeat("a", MAX_ID_BYTES + 1)
+    expect_err(try { let _ = SymbolId.new(long_val)?; true }, .StringTooLong)
+}
+
+test "effect set sorts deduplicates checks subset and enforces bound" {
+    let empty = EffectSet.empty()
+    assert(EffectSet.is_empty(empty))
+    try {
+        let a = EffectSet.new(["Fs", "Clock", "Fs"], ["IoError", "Malformed", "IoError"])?
+        assert(!EffectSet.is_empty(a))
+        assert(a.needs.len() == 2)
+        assert(a.needs[0] == "Clock")
+        assert(a.needs[1] == "Fs")
+        assert(a.fails.len() == 2)
+        assert(a.fails[0] == "IoError")
+        assert(a.fails[1] == "Malformed")
+        let b = EffectSet.new(["Clock", "Fs", "Stdio"], ["IoError", "Malformed", "Timeout"])?
+        assert(EffectSet.is_subset_of(a, b))
+        assert(!EffectSet.is_subset_of(b, a))
+    } catch { _ => assert(false) }
+    let too_many: Vec<str> = []
+    for i in 0..(MAX_EFFECTS_PER_SYMBOL + 1) { too_many.push("e${i}") }
+    expect_err(try { let _ = EffectSet.new(too_many, [])?; true }, .TooManyEffects)
+}
+
+test "symbol node import edge and call edge validation" {
+    let raw = sample_sym(.Blood, "./src/a.blood", "alpha", .Function, .Public, 5, 12, ["Stdio", "Clock"], ["IoError"])?
+    let norm = SymbolNode.normalised(raw)?
+    assert(norm.path == "src/a.blood")
+    assert(norm.effects.needs[0] == "Clock")
+    let multi = SymbolNode {
+        id: norm.id.clone(),
+        name: "alpha",
+        qualified_name: "mod.alpha",
+        kind: .Function,
+        visibility: .Public,
+        language: .Blood,
+        path: "src/a.blood",
+        start_line: 5,
+        end_line: 12,
+        signature: "fn alpha(\n\tx: u64\n)",
+        effects: EffectSet.empty(),
+        fields: ["pub x: u64"],
+        doc: "line one\nline two",
+        body_hash: "h1",
+    }
+    let _ = SymbolNode.normalised(multi)?
+    let bad_range = SymbolNode { start_line: 10, end_line: 4, ..norm.clone() }
+    expect_err(try { let _ = SymbolNode.normalised(bad_range)?; true }, .InvalidLineRange)
+    let many_fields: Vec<str> = []
+    for i in 0..(MAX_FIELDS_PER_SYMBOL + 1) { many_fields.push("f${i}: u64") }
+    let bad_fields = SymbolNode { fields: many_fields, ..norm.clone() }
+    expect_err(try { let _ = SymbolNode.normalised(bad_fields)?; true }, .TooManyFields)
+    let imp = ImportEdge.new("./src/a.blood", "std.text", "txt", 1, false)?
+    assert(imp.from_path == "src/a.blood")
+    expect_err(try { let _ = ImportEdge.new("src/a.blood", "std.text", "", 0, false)?; true }, .InvalidLineRange)
+    let cid = SymbolId.for_symbol(.Blood, "src/b.blood", "beta", 1)?
+    let call = CallEdge.new(norm.id, "beta", .Some(cid), 7, false)?
+    assert(call.callee_id.is_some())
+    expect_err(try { let _ = CallEdge.new(norm.id, "beta", .None, 0, true)?; true }, .InvalidLineRange)
+}
+
+test "file index and repo graph enforce bounds and uniqueness" {
+    let s1 = sample_sym(.Rust, "src/lib.rs", "run", .Function, .Public, 1, 5, [], [])?
+    let s2 = sample_sym(.Rust, "src/lib.rs", "dup", .Function, .Private, 6, 9, [], [])?
+    let s2_dup = SymbolNode { id: s1.id.clone(), ..s2 }
+    let f_dup = sample_file("src/lib.rs", .Rust, [s1.clone(), s2_dup], [], [])
+    expect_err(try {
+        let _ = FileIndex.new(f_dup.path, f_dup.language, f_dup.content_hash, f_dup.byte_len, f_dup.line_count, f_dup.symbols, [], [])?
+        true
+    }, .DuplicateSymbolId)
+
+    let big = sample_file("src/big.rs", .Rust, [], [], [])
+    expect_err(try {
+        let _ = FileIndex.new(big.path, big.language, big.content_hash, MAX_FILE_BYTES + 1, 1, [], [], [])?
+        true
+    }, .FileTooLarge)
+
+    let fa = sample_file("src/a.go", .Go, [sample_sym(.Go, "src/a.go", "Main", .Function, .Public, 1, 3, [], [])?], [], [])
+    let fb = sample_file("./src/a.go", .Go, [sample_sym(.Go, "src/a.go", "Other", .Function, .Private, 4, 6, [], [])?], [], [])
+    expect_err(try { let _ = RepoGraph.new([fa, fb])?; true }, .DuplicateFile)
+
+    let cross_sym = SymbolNode { id: s1.id.clone(), path: "src/b.rs", ..s1 }
+    let fc = sample_file("src/lib.rs", .Rust, [sample_sym(.Rust, "src/lib.rs", "run", .Function, .Public, 1, 5, [], [])?], [], [])
+    let fd = sample_file("src/b.rs", .Rust, [cross_sym], [], [])
+    expect_err(try { let _ = RepoGraph.new([fc, fd])?; true }, .DuplicateSymbolId)
+
+    let empty = RepoGraph.empty()
+    assert(empty.schema_version == SCHEMA_VERSION)
+    assert(empty.files.is_empty())
+    assert(RepoGraph.symbol_count(empty) == 0)
+    assert(RepoGraph.find_file(empty, "../escape.rs").is_none())
+}
+
+test "deterministic json serialisation is order independent and bounded" {
+    let b_sym1 = sample_sym(.Blood, "src/z.blood", "zeta", .Function, .Public, 10, 15, ["Stdio", "Clock"], ["IoError"])?
+    let b_sym2 = sample_sym(.Blood, "src/z.blood", "alpha", .Test, .Private, 1, 4, [], [])?
+    let b_imp1 = ImportEdge { from_path: "src/z.blood", target: "sightline.model", alias: "", line: 2, is_relative: false }
+    let b_imp2 = ImportEdge { from_path: "src/z.blood", target: "std.text", alias: "txt", line: 1, is_relative: false }
+    let b_call1 = CallEdge { caller: b_sym1.id.clone(), callee_name: "zeta_helper", callee_id: .None, line: 12, is_dynamic: false }
+    let b_call2 = CallEdge { caller: b_sym1.id.clone(), callee_name: "alpha", callee_id: .Some(b_sym2.id.clone()), line: 11, is_dynamic: false }
+    let f_blood_1 = sample_file("src/z.blood", .Blood, [b_sym1.clone(), b_sym2.clone()], [b_imp1.clone(), b_imp2.clone()], [b_call1.clone(), b_call2.clone()])
+    let f_blood_2 = sample_file("src/z.blood", .Blood, [b_sym2, b_sym1], [b_imp2, b_imp1], [b_call2, b_call1])
+    let f_ts = sample_file("web/app.ts", .TypeScript, [sample_sym(.TypeScript, "web/app.ts", "render", .Function, .Public, 1, 8, [], [])?], [], [])
+    let f_py = sample_file("scripts/run.py", .Python, [sample_sym(.Python, "scripts/run.py", "main", .Function, .Public, 1, 5, [], [])?], [], [])
+
+    let g1 = RepoGraph.new([f_blood_1, f_ts.clone(), f_py.clone()])?
+    let g2 = RepoGraph.new([f_py, f_blood_2, f_ts])?
+    assert(g1 == g2)
+    assert(RepoGraph.symbol_count(g1) == 4)
+    assert(RepoGraph.import_count(g1) == 2)
+    assert(RepoGraph.call_count(g1) == 2)
+    assert(RepoGraph.find_file(g1, "./web/app.ts").is_some())
+
+    let j1 = RepoGraph.to_json(g1)?
+    let j2 = RepoGraph.to_json(g2)?
+    assert(j1 == j2)
+    assert(j1.contains("\"schema_version\":1"))
+    assert(j1.contains("\"Blood\""))
+    assert(j1.contains("\"TypeScript\""))
+    assert(j1.contains("\"Python\""))
+
+    let decoded: RepoGraph = std.json.decode(j1)?
+    assert(decoded == g1)
+
+    let exact = RepoGraph.to_json_within(g1, j1.len())?
+    assert(exact == j1)
+    expect_err(try { let _ = RepoGraph.to_json_within(g1, j1.len() - 1)?; true }, .JsonTooLarge)
+}
+
+test "over-limit symbol import and call collections fail closed" {
+    let syms: Vec<SymbolNode> = []
+    for i in 0..(MAX_SYMBOLS_PER_FILE + 1) {
+        syms.push(sample_sym(.Python, "src/m.py", "f${i}", .Function, .Private, i + 1, i + 1, [], [])?)
+    }
+    let syms_res = try { let _ = FileIndex.new("src/m.py", .Python, "", 1, 1, syms, [], [])?; true }
+    let syms_err: Option<GraphError> = match syms_res { .Ok(_) => .None, .Err(e) => .Some(e) }
+    assert(syms_err == .Some(.TooManySymbols))
+
+    let imps: Vec<ImportEdge> = []
+    for i in 0..(MAX_IMPORTS_PER_FILE + 1) {
+        imps.push(ImportEdge { from_path: "src/m.py", target: "m${i}", alias: "", line: i + 1, is_relative: false })
+    }
+    let imps_res = try { let _ = FileIndex.new("src/m.py", .Python, "", 1, 1, [], imps, [])?; true }
+    let imps_err: Option<GraphError> = match imps_res { .Ok(_) => .None, .Err(e) => .Some(e) }
+    assert(imps_err == .Some(.TooManyImports))
+
+    let caller = SymbolId.for_symbol(.Python, "src/m.py", "main", 1)?
+    let calls: Vec<CallEdge> = []
+    for i in 0..(MAX_CALLS_PER_FILE + 1) {
+        calls.push(CallEdge { caller: caller.clone(), callee_name: "c${i}", callee_id: .None, line: i + 1, is_dynamic: false })
+    }
+    let calls_res = try { let _ = FileIndex.new("src/m.py", .Python, "", 1, 1, [], [], calls)?; true }
+    let calls_err: Option<GraphError> = match calls_res { .Ok(_) => .None, .Err(e) => .Some(e) }
+    assert(calls_err == .Some(.TooManyCalls))
+}

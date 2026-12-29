@@ -1,0 +1,474 @@
+/// Immutable polyglot symbol-graph intermediate representation for Sightline.
+namespace sightline.model
+
+/// Canonical schema version emitted by Sightline JSON serialisation.
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Hard denial-of-service bounds enforced across IR construction and serialisation.
+pub const MAX_FILES_PER_REPO: u64 = 50000
+pub const MAX_SYMBOLS_PER_FILE: u64 = 10000
+pub const MAX_IMPORTS_PER_FILE: u64 = 2000
+pub const MAX_CALLS_PER_FILE: u64 = 20000
+pub const MAX_EFFECTS_PER_SYMBOL: u64 = 64
+pub const MAX_FIELDS_PER_SYMBOL: u64 = 256
+pub const MAX_PATH_BYTES: u64 = 512
+pub const MAX_NAME_BYTES: u64 = 256
+pub const MAX_ID_BYTES: u64 = 768
+pub const MAX_SIG_BYTES: u64 = 2048
+pub const MAX_DOC_BYTES: u64 = 2048
+pub const MAX_HASH_BYTES: u64 = 128
+pub const MAX_FILE_BYTES: u64 = 16777216
+pub const MAX_TOTAL_SYMBOLS: u64 = 500000
+pub const MAX_TOTAL_EDGES: u64 = 1000000
+pub const MAX_JSON_BYTES: u64 = 67108864
+
+/// Fail-closed validation and bound-violation errors for symbol-graph values.
+@derive(Copy, Eq, Show)
+pub enum GraphError {
+    EmptyValue, InvalidPath, InvalidControlChar, InvalidLineRange
+    DuplicateFile, DuplicateSymbolId
+    TooManyFiles, TooManySymbols, TooManyImports, TooManyCalls, TooManyEffects, TooManyFields
+    StringTooLong, FileTooLarge, JsonTooLarge
+}
+
+/// Supported source languages across Sightline's zero-lock-in polyglot engine.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Language { Blood, Rust, Go, TypeScript, Python }
+
+/// Canonical lowercase identifier for a supported language.
+pub fn Language.as_str(lang: Language) -> str {
+    match lang { .Blood => "blood", .Rust => "rust", .Go => "go", .TypeScript => "typescript", .Python => "python" }
+}
+
+/// Maps a file extension (with or without leading dot) to a supported language.
+pub fn Language.from_extension(ext: str) -> Option<Language> {
+    let clean = if ext.starts_with(".") { ext[1..ext.len()] } else { ext }
+    if clean == "blood" { return .Some(.Blood) }
+    if clean == "rs" { return .Some(.Rust) }
+    if clean == "go" { return .Some(.Go) }
+    if clean == "ts" || clean == "tsx" || clean == "js" || clean == "jsx" || clean == "mjs" || clean == "cjs" {
+        return .Some(.TypeScript)
+    }
+    if clean == "py" || clean == "pyi" { return .Some(.Python) }
+    .None
+}
+
+/// Infers a supported language from a file path suffix.
+pub fn Language.from_path(path: str) -> Option<Language> {
+    let dot = std.text.rfind(path, ".") catch { NotFound => return .None }
+    let slash = std.text.rfind(path, "/") catch { NotFound => 0 }
+    if dot < slash { return .None }
+    Language.from_extension(path[dot..path.len()])
+}
+
+/// Language-neutral declaration classification.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum SymbolKind {
+    Function, Method, Struct, Enum, Trait, Interface
+    Impl, TypeAlias, Const, Module, Service, Test
+}
+
+/// Returns whether a symbol represents a test block or test function.
+pub fn SymbolKind.is_test(kind: SymbolKind) -> bool { kind == .Test }
+
+/// Language-neutral symbol visibility classification.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Visibility { Public, Internal, Private }
+
+/// Returns whether a symbol is exported outside its owning package or module.
+pub fn Visibility.is_exported(vis: Visibility) -> bool { vis == .Public }
+
+/// Exposure rank used for public-surface diffing (`Private < Internal < Public`).
+pub fn Visibility.rank(vis: Visibility) -> u8 {
+    match vis { .Private => 0, .Internal => 1, .Public => 2 }
+}
+
+/// Stable, canonical identifier for a symbol node.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct SymbolId { pub value: str }
+
+/// Validates and wraps a raw symbol identifier string.
+pub fn SymbolId.new(value: str) -> SymbolId fails { GraphError } {
+    validate_strict_text(value, MAX_ID_BYTES, false)?
+    SymbolId { value: value.clone() }
+}
+
+/// Builds a deterministic symbol identifier from canonical declaration parts.
+pub fn SymbolId.for_symbol(lang: Language, path: str, name: str, start_line: u64) -> SymbolId fails { GraphError } {
+    let norm_path = normalise_rel_path(path)?
+    validate_strict_text(name, MAX_NAME_BYTES, false)?
+    SymbolId.new("${lang.as_str()}:${norm_path}:${name}:${start_line}")?
+}
+
+/// Canonicalised capability and failure-effect set attached to a symbol.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct EffectSet {
+    pub needs: Vec<str>
+    pub fails: Vec<str>
+}
+
+/// Returns an empty effect set with no capabilities or failures.
+pub fn EffectSet.empty() -> EffectSet { EffectSet { needs: [], fails: [] } }
+
+/// Validates, sorts, and deduplicates both capability and failure effect lists.
+pub fn EffectSet.new(needs: Vec<str>, fails: Vec<str>) -> EffectSet fails { GraphError } {
+    let norm_needs = normalise_effect_list(needs)?
+    let norm_fails = normalise_effect_list(fails)?
+    EffectSet { needs: norm_needs, fails: norm_fails }
+}
+
+/// Returns true when neither capabilities nor failures are declared.
+pub fn EffectSet.is_empty(es: EffectSet) -> bool { es.needs.is_empty() && es.fails.is_empty() }
+
+/// Returns true when every declared capability and failure in `sub` also exists in `sup`.
+pub fn EffectSet.is_subset_of(sub: EffectSet, sup: EffectSet) -> bool {
+    is_str_subset(sub.needs, sup.needs) && is_str_subset(sub.fails, sup.fails)
+}
+
+/// Immutable declaration node in a polyglot repository symbol graph.
+@derive(Eq, Hash, Show, std.Json)
+pub struct SymbolNode {
+    pub id: SymbolId
+    pub name: str
+    pub qualified_name: str
+    pub kind: SymbolKind
+    pub visibility: Visibility
+    pub language: Language
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub signature: str
+    pub effects: EffectSet
+    pub fields: Vec<str>
+    pub doc: str
+    pub body_hash: str
+}
+
+/// Validates and returns a canonicalised immutable symbol node.
+pub fn SymbolNode.normalised(node: SymbolNode) -> SymbolNode fails { GraphError } {
+    let id = SymbolId.new(node.id.value)?
+    validate_strict_text(node.name, MAX_NAME_BYTES, false)?
+    validate_strict_text(node.qualified_name, MAX_ID_BYTES, false)?
+    let norm_path = normalise_rel_path(node.path)?
+    if node.start_line == 0 || node.end_line < node.start_line { fail .InvalidLineRange }
+    validate_multiline_text(node.signature, MAX_SIG_BYTES)?
+    validate_multiline_text(node.doc, MAX_DOC_BYTES)?
+    validate_strict_text(node.body_hash, MAX_HASH_BYTES, true)?
+    let effects = EffectSet.new(node.effects.needs, node.effects.fails)?
+    let fields = validate_str_list(node.fields, MAX_FIELDS_PER_SYMBOL, MAX_SIG_BYTES, .TooManyFields)?
+    SymbolNode {
+        id: id, name: node.name.clone(), qualified_name: node.qualified_name.clone(),
+        kind: node.kind, visibility: node.visibility, language: node.language,
+        path: norm_path, start_line: node.start_line, end_line: node.end_line,
+        signature: node.signature.clone(), effects: effects, fields: fields,
+        doc: node.doc.clone(), body_hash: node.body_hash.clone(),
+    }
+}
+
+/// Directed file-level import or module-dependency edge.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct ImportEdge {
+    pub from_path: str
+    pub target: str
+    pub alias: str
+    pub line: u64
+    pub is_relative: bool
+}
+
+/// Validates and constructs a normalised import edge.
+pub fn ImportEdge.new(from_path: str, target: str, alias: str, line: u64, is_relative: bool) -> ImportEdge fails { GraphError } {
+    let norm_from = normalise_rel_path(from_path)?
+    validate_strict_text(target, MAX_PATH_BYTES, false)?
+    validate_strict_text(alias, MAX_NAME_BYTES, true)?
+    if line == 0 { fail .InvalidLineRange }
+    ImportEdge { from_path: norm_from, target: target.clone(), alias: alias.clone(), line: line, is_relative: is_relative }
+}
+
+/// Directed call-site edge linking a caller symbol to a callee name and optional resolved id.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct CallEdge {
+    pub caller: SymbolId
+    pub callee_name: str
+    pub callee_id: Option<SymbolId>
+    pub line: u64
+    pub is_dynamic: bool
+}
+
+/// Validates and constructs a call-site edge.
+pub fn CallEdge.new(caller: SymbolId, callee_name: str, callee_id: Option<SymbolId>, line: u64, is_dynamic: bool) -> CallEdge fails { GraphError } {
+    let clean_caller = SymbolId.new(caller.value)?
+    validate_strict_text(callee_name, MAX_ID_BYTES, false)?
+    let clean_callee: Option<SymbolId> = match callee_id { .Some(cid) => .Some(SymbolId.new(cid.value)?), .None => .None }
+    if line == 0 { fail .InvalidLineRange }
+    CallEdge { caller: clean_caller, callee_name: callee_name.clone(), callee_id: clean_callee, line: line, is_dynamic: is_dynamic }
+}
+
+/// Immutable per-file symbol and edge index.
+@derive(Eq, Hash, Show, std.Json)
+pub struct FileIndex {
+    pub path: str
+    pub language: Language
+    pub content_hash: str
+    pub byte_len: u64
+    pub line_count: u64
+    pub symbols: Vec<SymbolNode>
+    pub imports: Vec<ImportEdge>
+    pub calls: Vec<CallEdge>
+}
+
+/// Validates bounds, normalises paths, enforces symbol-id uniqueness, and canonically sorts entries.
+pub fn FileIndex.new(
+    path: str, language: Language, content_hash: str, byte_len: u64, line_count: u64,
+    symbols: Vec<SymbolNode>, imports: Vec<ImportEdge>, calls: Vec<CallEdge>,
+) -> FileIndex fails { GraphError } {
+    let norm_path = normalise_rel_path(path)?
+    validate_strict_text(content_hash, MAX_HASH_BYTES, true)?
+    if byte_len > MAX_FILE_BYTES { fail .FileTooLarge }
+    if symbols.len() > MAX_SYMBOLS_PER_FILE { fail .TooManySymbols }
+    if imports.len() > MAX_IMPORTS_PER_FILE { fail .TooManyImports }
+    if calls.len() > MAX_CALLS_PER_FILE { fail .TooManyCalls }
+    let norm_symbols = normalise_symbols(symbols, norm_path)?
+    let norm_imports = normalise_imports(imports, norm_path)?
+    let norm_calls = normalise_calls(calls)?
+    FileIndex {
+        path: norm_path, language: language, content_hash: content_hash.clone(),
+        byte_len: byte_len, line_count: line_count,
+        symbols: norm_symbols, imports: norm_imports, calls: norm_calls,
+    }
+}
+
+/// Immutable whole-repository polyglot symbol graph.
+@derive(Eq, Hash, Show, std.Json)
+pub struct RepoGraph {
+    pub schema_version: u64
+    pub files: Vec<FileIndex>
+}
+
+/// Returns an empty canonical repository graph at the current schema version.
+pub fn RepoGraph.empty() -> RepoGraph { RepoGraph { schema_version: SCHEMA_VERSION, files: [] } }
+
+/// Validates global bounds and uniqueness, then canonically orders all files and contents.
+pub fn RepoGraph.new(files: Vec<FileIndex>) -> RepoGraph fails { GraphError } {
+    if files.len() > MAX_FILES_PER_REPO { fail .TooManyFiles }
+    let total_symbols: u64 = 0
+    let total_edges: u64 = 0
+    let norm_files: Vec<FileIndex> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let f = files[i]
+        let nf = FileIndex.new(f.path, f.language, f.content_hash, f.byte_len, f.line_count, f.symbols, f.imports, f.calls)?
+        total_symbols = checked_add_limit(total_symbols, nf.symbols.len(), MAX_TOTAL_SYMBOLS, .TooManySymbols)?
+        let file_edges = checked_add_limit(nf.imports.len(), nf.calls.len(), MAX_TOTAL_EDGES, .TooManyCalls)?
+        total_edges = checked_add_limit(total_edges, file_edges, MAX_TOTAL_EDGES, .TooManyCalls)?
+        norm_files.push(move nf)
+    }
+    norm_files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    check_unique_file_paths(norm_files)?
+    check_unique_repo_symbol_ids(norm_files)?
+    RepoGraph { schema_version: SCHEMA_VERSION, files: norm_files }
+}
+
+/// Returns the total number of symbols indexed across all files.
+pub fn RepoGraph.symbol_count(graph: RepoGraph) -> u64 {
+    let total: u64 = 0
+    for i in 0..graph.files.len() { total += graph.files[i].symbols.len() }
+    total
+}
+
+/// Returns the total number of import edges across all files.
+pub fn RepoGraph.import_count(graph: RepoGraph) -> u64 {
+    let total: u64 = 0
+    for i in 0..graph.files.len() { total += graph.files[i].imports.len() }
+    total
+}
+
+/// Returns the total number of call edges across all files.
+pub fn RepoGraph.call_count(graph: RepoGraph) -> u64 {
+    let total: u64 = 0
+    for i in 0..graph.files.len() { total += graph.files[i].calls.len() }
+    total
+}
+
+/// Looks up a file index by normalised repository-relative path.
+pub fn RepoGraph.find_file(graph: RepoGraph, path: str) -> Option<view FileIndex> {
+    let .Some(target) = (try { normalise_rel_path(path)? }).ok() else { return .None }
+    for i in 0..graph.files.len() {
+        if graph.files[i].path == target { return graph.files.get_view(i) }
+    }
+    .None
+}
+
+/// Serialises the graph to deterministic, canonical JSON bounded by `MAX_JSON_BYTES`.
+pub fn RepoGraph.to_json(graph: RepoGraph) -> str fails { GraphError } {
+    RepoGraph.to_json_within(graph, MAX_JSON_BYTES)?
+}
+
+/// Serialises the graph to deterministic JSON, failing closed if output exceeds `max_bytes`.
+pub fn RepoGraph.to_json_within(graph: RepoGraph, max_bytes: u64) -> str fails { GraphError } {
+    let canonical = RepoGraph.new(graph.files)?
+    let need: u64 = 0
+    let scratch: [u8; 64] = [0u8; 64]
+    std.Json.to_json(canonical, mut scratch, mut need)
+    if need > max_bytes { fail .JsonTooLarge }
+    std.json.encode(canonical)
+}
+
+priv fn checked_add_limit(a: u64, b: u64, limit: u64, err: GraphError) -> u64 fails { GraphError } {
+    if b > limit || a > limit - b { fail err }
+    a + b
+}
+
+priv fn has_disallowed_control(s: str, allow_ws: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == 0x7f { return true }
+        if b < 0x20 && !(allow_ws && (b == 0x09 || b == 0x0a)) { return true }
+    }
+    false
+}
+
+priv fn validate_strict_text(s: str, max_bytes: u64, allow_empty: bool) fails { GraphError } {
+    if !allow_empty && s.is_empty() { fail .EmptyValue }
+    if s.len() > max_bytes { fail .StringTooLong }
+    if has_disallowed_control(s, false) { fail .InvalidControlChar }
+}
+
+priv fn validate_multiline_text(s: str, max_bytes: u64) fails { GraphError } {
+    if s.len() > max_bytes { fail .StringTooLong }
+    if has_disallowed_control(s, true) { fail .InvalidControlChar }
+}
+
+priv fn normalise_rel_path(raw: str) -> str fails { GraphError } {
+    validate_strict_text(raw, MAX_PATH_BYTES, false)?
+    if raw.starts_with("/") || raw.contains("\\") { fail .InvalidPath }
+    let parts = raw.split("/")
+    let kept: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { fail .InvalidPath }
+        kept.push(seg.clone())
+    }
+    if kept.is_empty() { fail .InvalidPath }
+    std.text.join(kept, "/")
+}
+
+priv fn validate_str_list(items: Vec<str>, max_items: u64, max_bytes: u64, err: GraphError) -> Vec<str> fails { GraphError } {
+    if items.len() > max_items { fail err }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        validate_strict_text(items[i], max_bytes, false)?
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn normalise_effect_list(items: Vec<str>) -> Vec<str> fails { GraphError } {
+    let sorted = validate_str_list(items, MAX_EFFECTS_PER_SYMBOL, MAX_NAME_BYTES, .TooManyEffects)?
+    sorted.sort()
+    let dedup: Vec<str> = []
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[i - 1] { dedup.push(sorted[i].clone()) }
+    }
+    dedup
+}
+
+priv fn is_str_subset(sub: Vec<str>, sup: Vec<str>) -> bool {
+    for i in 0..sub.len() {
+        if !sup.contains(sub[i]) { return false }
+    }
+    true
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less } else if a > b { return .Greater } else { return .Equal }
+}
+
+priv fn cmp_opt_id(a: Option<SymbolId>, b: Option<SymbolId>) -> Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(x), .Some(y)) => std.text.cmp(x.value, y.value),
+    }
+}
+
+priv fn cmp_symbol(a: SymbolNode, b: SymbolNode) -> Ordering {
+    if a.start_line != b.start_line { return cmp_u64(a.start_line, b.start_line) }
+    if a.end_line != b.end_line { return cmp_u64(a.end_line, b.end_line) }
+    if a.name != b.name { return std.text.cmp(a.name, b.name) }
+    std.text.cmp(a.id.value, b.id.value)
+}
+
+priv fn cmp_import(a: ImportEdge, b: ImportEdge) -> Ordering {
+    if a.line != b.line { return cmp_u64(a.line, b.line) }
+    if a.target != b.target { return std.text.cmp(a.target, b.target) }
+    if a.alias != b.alias { return std.text.cmp(a.alias, b.alias) }
+    std.text.cmp(a.from_path, b.from_path)
+}
+
+priv fn cmp_call(a: CallEdge, b: CallEdge) -> Ordering {
+    if a.line != b.line { return cmp_u64(a.line, b.line) }
+    if a.caller.value != b.caller.value { return std.text.cmp(a.caller.value, b.caller.value) }
+    if a.callee_name != b.callee_name { return std.text.cmp(a.callee_name, b.callee_name) }
+    let c4 = cmp_opt_id(a.callee_id, b.callee_id)
+    if c4 != .Equal { return c4 }
+    if a.is_dynamic == b.is_dynamic { .Equal } else if a.is_dynamic { .Greater } else { .Less }
+}
+
+priv fn check_unique_ids(mut ids: Vec<str>, err: GraphError) fails { GraphError } {
+    ids.sort()
+    for i in 1..ids.len() {
+        if ids[i] == ids[i - 1] { fail err }
+    }
+}
+
+priv fn normalise_symbols(symbols: Vec<SymbolNode>, file_path: str) -> Vec<SymbolNode> fails { GraphError } {
+    let out: Vec<SymbolNode> = Vec.with_capacity(symbols.len())
+    let ids: Vec<str> = Vec.with_capacity(symbols.len())
+    for i in 0..symbols.len() {
+        let sym = SymbolNode.normalised(symbols[i])?
+        if sym.path != file_path { fail .InvalidPath }
+        ids.push(sym.id.value.clone())
+        out.push(move sym)
+    }
+    check_unique_ids(mut ids, .DuplicateSymbolId)?
+    out.sort_by { a, b => cmp_symbol(a, b) }
+    out
+}
+
+priv fn normalise_imports(imports: Vec<ImportEdge>, file_path: str) -> Vec<ImportEdge> fails { GraphError } {
+    let out: Vec<ImportEdge> = Vec.with_capacity(imports.len())
+    for i in 0..imports.len() {
+        let r = imports[i]
+        let edge = ImportEdge.new(r.from_path, r.target, r.alias, r.line, r.is_relative)?
+        if edge.from_path != file_path { fail .InvalidPath }
+        out.push(move edge)
+    }
+    out.sort_by { a, b => cmp_import(a, b) }
+    out
+}
+
+priv fn normalise_calls(calls: Vec<CallEdge>) -> Vec<CallEdge> fails { GraphError } {
+    let out: Vec<CallEdge> = Vec.with_capacity(calls.len())
+    for i in 0..calls.len() {
+        let r = calls[i]
+        out.push(CallEdge.new(r.caller, r.callee_name, r.callee_id, r.line, r.is_dynamic)?)
+    }
+    out.sort_by { a, b => cmp_call(a, b) }
+    out
+}
+
+priv fn check_unique_file_paths(files: Vec<FileIndex>) fails { GraphError } {
+    for i in 1..files.len() {
+        if files[i].path == files[i - 1].path { fail .DuplicateFile }
+    }
+}
+
+priv fn check_unique_repo_symbol_ids(files: Vec<FileIndex>) fails { GraphError } {
+    let ids: Vec<str> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        for j in 0..f.symbols.len() { ids.push(f.symbols[j].id.value.clone()) }
+    }
+    check_unique_ids(mut ids, .DuplicateSymbolId)?
+}
