@@ -1,0 +1,417 @@
+/// Bounded, comment-, string-, and docstring-aware TypeScript/JS and Python extractors.
+namespace sightline.parser
+
+/// Hard denial-of-service bounds enforced during TypeScript/JS and Python extraction.
+pub const SCR_MAX_TOKENS: u64 = 250000
+pub const SCR_MAX_DEPTH: u64 = 256
+pub const SCR_MAX_GEN_SCAN: u64 = 128
+
+@derive(Copy, Eq, Show)
+priv enum ScrTokKind { Ident, Str, Punct, Num, Doc }
+@derive(Copy, Eq, Show)
+priv struct ScrTok { kind: ScrTokKind, start: u64, end: u64, line: u64, col: u64 }
+priv struct ScrStep { next: u64, newlines: u64 }
+priv struct ScrState {
+    lang: sightline.model.Language, path: str, source: str, tokens: Vec<ScrTok>,
+    pending_vis: sightline.model.Visibility, has_vis: bool, doc_lines: Vec<str>,
+    symbols: Vec<sightline.model.SymbolNode>, imports: Vec<sightline.model.ImportEdge>,
+    calls: Vec<sightline.model.CallEdge>, used_ids: Vec<str>,
+}
+
+/// Parses a TypeScript or JavaScript source file into a canonical, validated `FileIndex`.
+///
+/// Handles comments, JSDoc, strings, template/regex literals, `export`/`import`,
+/// classes, interfaces, enums, functions, arrows, and `describe`/`it`/`test` blocks.
+pub fn parse_typescript(path: str, source: str) -> sightline.model.FileIndex fails { sightline.model.GraphError } {
+    if source.len() > sightline.model.MAX_FILE_BYTES { fail .FileTooLarge }
+    let st = ScrState { lang: .TypeScript, path: path.clone(), source: source.clone(), tokens: scr_ts_lex(source)?, pending_vis: .Internal, has_vis: false, doc_lines: [], symbols: [], imports: [], calls: [], used_ids: [] }
+    scr_ts_stream(mut st, 0, st.tokens.len(), "", false, 0)?; scr_resolve_calls(mut st)
+    sightline.model.FileIndex.new(path, .TypeScript, fnv1a_hex(source), source.len(), count_lines(source), st.symbols, st.imports, st.calls)?
+}
+
+/// Parses a Python source file into a canonical, validated `FileIndex`.
+///
+/// Handles `#` comments, strings/docstrings, decorators, `import`/`from`, classes,
+/// methods, functions, `def test_*`, constants, and call sites.
+pub fn parse_python(path: str, source: str) -> sightline.model.FileIndex fails { sightline.model.GraphError } {
+    if source.len() > sightline.model.MAX_FILE_BYTES { fail .FileTooLarge }
+    let st = ScrState { lang: .Python, path: path.clone(), source: source.clone(), tokens: scr_py_lex(source)?, pending_vis: .Public, has_vis: false, doc_lines: [], symbols: [], imports: [], calls: [], used_ids: [] }
+    scr_py_stream(mut st, 0, st.tokens.len(), "", false, 0)?; scr_resolve_calls(mut st)
+    sightline.model.FileIndex.new(path, .Python, fnv1a_hex(source), source.len(), count_lines(source), st.symbols, st.imports, st.calls)?
+}
+
+priv fn scr_push_tok(mut toks: Vec<ScrTok>, kind: ScrTokKind, start: u64, end: u64, line: u64, col: u64, slen: u64) fails { sightline.model.GraphError } {
+    if toks.len() >= SCR_MAX_TOKENS { fail .FileTooLarge }
+    if start <= end && end <= slen { toks.push(ScrTok { kind: kind, start: start, end: end, line: line, col: col }) }
+}
+priv fn scr_skip_str(s: str, start: u64, qp: u64, tri: bool) -> ScrStep {
+    let d = s.byte(qp); let i = if tri { qp + 3 } else { qp + 1 }; let nl: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x5c { if i + 1 < s.len() && s.byte(i + 1) == 0x0a { nl += 1 }; i += if i + 1 < s.len() { 2 } else { 1 } }
+        else if b == 0x0a { nl += 1; i += 1 }
+        else if tri && b == d && i + 2 < s.len() && s.byte(i + 1) == d && s.byte(i + 2) == d { return ScrStep { next: i + 3, newlines: nl } }
+        else if !tri && b == d { return ScrStep { next: i + 1, newlines: nl } } else { i += 1 }
+    }
+    ScrStep { next: if i <= start { start + 1 } else { i }, newlines: nl }
+}
+priv fn scr_ts_lex(s: str) -> Vec<ScrTok> fails { sightline.model.GraphError } {
+    let toks: Vec<ScrTok> = []; let i: u64 = 0; let line: u64 = 1; let ls: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i); if b == 0x0a { line += 1; i += 1; ls = i; continue }
+        if b == 0x20 || b == 0x09 || b == 0x0d { i += 1; continue }
+        let st = scr_ts_lex_next(s, i, line, if i >= ls { i - ls } else { 0 }, mut toks)?
+        if st.newlines > 0 { line += st.newlines; ls = st.next }; i = if st.next <= i { i + 1 } else { st.next }
+    }
+    toks
+}
+priv fn scr_ts_lex_block(s: str, i: u64, line: u64, col: u64, mut toks: Vec<ScrTok>) -> ScrStep fails { sightline.model.GraphError } {
+    let is_doc = i + 2 < s.len() && s.byte(i + 2) == 0x2a && !(i + 3 < s.len() && s.byte(i + 3) == 0x2f)
+    let k = i + 2; let nl: u64 = 0; let closed = false
+    while k < s.len() { let b = s.byte(k); if b == 0x0a { nl += 1; k += 1 } else if b == 0x2a && k + 1 < s.len() && s.byte(k + 1) == 0x2f { closed = true; k += 2; break } else { k += 1 } }
+    // Clamp Doc start to e and skip empty/unterminated `/**` at EOF so slices never invert.
+    let e = if closed && k >= 2 { k - 2 } else { k }; let ds = if i + 3 < e { i + 3 } else { e }
+    if is_doc && ds < e { scr_push_tok(mut toks, .Doc, ds, e, line, col, s.len())? }; ScrStep { next: k, newlines: nl }
+}
+priv fn scr_ts_regex_ok(s: str, toks: Vec<ScrTok>) -> bool {
+    if toks.is_empty() { return true }; let p = toks[toks.len() - 1]
+    if p.kind == .Punct { let c = s.byte(p.start); return c != 0x29 && c != 0x5d && c != 0x7d }
+    p.kind == .Ident && match s[p.start..p.end].clone() { "return" | "throw" | "case" | "typeof" | "void" | "delete" | "in" | "of" | "new" | "await" | "yield" => true, _ => false }
+}
+priv fn scr_ts_skip_regex(s: str, start: u64) -> u64 {
+    let i = start + 1; let cls = false
+    while i < s.len() { let b = s.byte(i); if b == 0x5c && i + 1 < s.len() && s.byte(i + 1) != 0x0a { i += 2; continue }; if b == 0x0a { return start }; if b == 0x5b { cls = true } else if b == 0x5d { cls = false } else if b == 0x2f && !cls { let e = i + 1; while e < s.len() && is_ident_start(s.byte(e)) { e += 1 }; return e }; i += 1 }
+    start
+}
+priv fn scr_ts_skip_tpl(s: str, start: u64, depth: u64) -> ScrStep fails { sightline.model.GraphError } {
+    if depth > SCR_MAX_DEPTH { fail .FileTooLarge }; let i = start + 1; let nl: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x5c { if i + 1 < s.len() && s.byte(i + 1) == 0x0a { nl += 1 }; i += if i + 1 < s.len() { 2 } else { 1 } }
+        else if b == 0x0a { nl += 1; i += 1 } else if b == 0x60 { return ScrStep { next: i + 1, newlines: nl } }
+        else if b == 0x24 && i + 1 < s.len() && s.byte(i + 1) == 0x7b { let sub = scr_ts_skip_interp(s, i + 2, depth + 1)?; i = sub.next; nl += sub.newlines } else { i += 1 }
+    }
+    ScrStep { next: i, newlines: nl }
+}
+priv fn scr_ts_skip_interp(s: str, start: u64, base: u64) -> ScrStep fails { sightline.model.GraphError } {
+    if base > SCR_MAX_DEPTH { fail .FileTooLarge }; let i = start; let d: u64 = 1; let nl: u64 = 0
+    while i < s.len() && d > 0 {
+        let b = s.byte(i)
+        if b == 0x0a { nl += 1; i += 1 } else if b == 0x7b { d += 1; if base + d > SCR_MAX_DEPTH { fail .FileTooLarge }; i += 1 }
+        else if b == 0x7d { d -= 1; i += 1 } else if b == 0x22 || b == 0x27 { let sub = scr_skip_str(s, i, i, false); i = sub.next; nl += sub.newlines }
+        else if b == 0x60 { let sub = scr_ts_skip_tpl(s, i, base + d)?; i = sub.next; nl += sub.newlines } else { i += 1 }
+    }
+    ScrStep { next: i, newlines: nl }
+}
+priv fn scr_ts_lex_next(s: str, i: u64, line: u64, col: u64, mut toks: Vec<ScrTok>) -> ScrStep fails { sightline.model.GraphError } {
+    let b = s.byte(i); let nb: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    if b == 0x2f && nb == 0x2f { let e = i + 2; while e < s.len() && s.byte(e) != 0x0a { e += 1 }; return ScrStep { next: e, newlines: 0 } }
+    if b == 0x2f && nb == 0x2a { return scr_ts_lex_block(s, i, line, col, mut toks)? }
+    if b == 0x2f && scr_ts_regex_ok(s, toks) { let re = scr_ts_skip_regex(s, i); if re > i { scr_push_tok(mut toks, .Str, i, re, line, col, s.len())?; return ScrStep { next: re, newlines: 0 } } }
+    if b == 0x22 || b == 0x27 { let st = scr_skip_str(s, i, i, false); scr_push_tok(mut toks, .Str, i, st.next, line, col, s.len())?; return st }
+    if b == 0x60 { let st = scr_ts_skip_tpl(s, i, 1)?; scr_push_tok(mut toks, .Str, i, st.next, line, col, s.len())?; return st }
+    if is_ident_start(b) || b == 0x24 { let e = i + 1; while e < s.len() && (is_ident_cont(s.byte(e)) || s.byte(e) == 0x24) { e += 1 }; scr_push_tok(mut toks, .Ident, i, e, line, col, s.len())?; return ScrStep { next: e, newlines: 0 } }
+    if is_digit(b) { let e = scan_word(s, i, true); scr_push_tok(mut toks, .Num, i, e, line, col, s.len())?; return ScrStep { next: e, newlines: 0 } }
+    scr_push_tok(mut toks, .Punct, i, i + 1, line, col, s.len())?; ScrStep { next: i + 1, newlines: 0 }
+}
+
+priv fn scr_py_prefix_len(s: str, i: u64) -> u64 {
+    let k = i; let cnt: u64 = 0
+    while k < s.len() && cnt < 2 { let b = s.byte(k); if b == 0x72 || b == 0x52 || b == 0x62 || b == 0x42 || b == 0x75 || b == 0x55 || b == 0x66 || b == 0x46 { k += 1; cnt += 1 } else { break } }
+    if k < s.len() && (s.byte(k) == 0x22 || s.byte(k) == 0x27) { cnt } else { 0 }
+}
+priv fn scr_py_lex_next(s: str, i: u64, line: u64, col: u64, mut toks: Vec<ScrTok>) -> ScrStep fails { sightline.model.GraphError } {
+    let b = s.byte(i); if b == 0x23 { let e = i; while e < s.len() && s.byte(e) != 0x0a { e += 1 }; return ScrStep { next: e, newlines: 0 } }
+    let pl = scr_py_prefix_len(s, i)
+    if pl > 0 || b == 0x22 || b == 0x27 {
+        let qp = i + pl; let d = s.byte(qp); let tri = qp + 2 < s.len() && s.byte(qp + 1) == d && s.byte(qp + 2) == d
+        let st = scr_skip_str(s, i, qp, tri); scr_push_tok(mut toks, .Str, i, st.next, line, col, s.len())?; return st
+    }
+    if is_ident_start(b) { let e = scan_word(s, i, false); scr_push_tok(mut toks, .Ident, i, e, line, col, s.len())?; return ScrStep { next: e, newlines: 0 } }
+    if is_digit(b) { let e = scan_word(s, i, true); scr_push_tok(mut toks, .Num, i, e, line, col, s.len())?; return ScrStep { next: e, newlines: 0 } }
+    scr_push_tok(mut toks, .Punct, i, i + 1, line, col, s.len())?; ScrStep { next: i + 1, newlines: 0 }
+}
+priv fn scr_py_lex(s: str) -> Vec<ScrTok> fails { sightline.model.GraphError } {
+    let toks: Vec<ScrTok> = []; let i: u64 = 0; let line: u64 = 1; let col: u64 = 0; let sol = true
+    while i < s.len() {
+        let b = s.byte(i); if b == 0x0a { line += 1; col = 0; sol = true; i += 1; continue }
+        if b == 0x20 || b == 0x09 || b == 0x0d { if sol { col += if b == 0x09 { 4 } else if b == 0x20 { 1 } else { 0 } }; i += 1; continue }
+        sol = false; let st = scr_py_lex_next(s, i, line, col, mut toks)?
+        if st.newlines > 0 { line += st.newlines; col = 0; sol = true }; i = if st.next <= i { i + 1 } else { st.next }
+    }
+    toks
+}
+
+priv fn scr_tt(st: ScrState, idx: u64) -> str { let t = st.tokens[idx]; st.source[t.start..t.end].clone() }
+priv fn scr_is(st: ScrState, idx: u64, end: u64, kind: ScrTokKind, text: str) -> bool { idx < end && st.tokens[idx].kind == kind && st.source[st.tokens[idx].start..st.tokens[idx].end] == text }
+priv fn scr_hdr(st: ScrState, lo: u64, hi: u64, max_bytes: u64) -> str { if lo >= hi || lo >= st.tokens.len() { return "" }; sanitise_text(st.source[st.tokens[lo].start..st.tokens[hi - 1].end], max_bytes, false) }
+priv fn scr_unquote(raw: str) -> str {
+    let p = scr_py_prefix_len(raw, 0); if p >= raw.len() { return "" }; let body = raw[p..raw.len()]
+    if body.len() >= 6 && ((body.starts_with("\"\"\"") && body.ends_with("\"\"\"")) || (body.starts_with("'''") && body.ends_with("'''"))) { return body[3..body.len() - 3].clone() }
+    if body.len() >= 2 { let c = body.byte(0); if (c == 0x22 || c == 0x27 || c == 0x60) && body.byte(body.len() - 1) == c { return body[1..body.len() - 1].clone() } }
+    body.clone()
+}
+priv fn scr_clean_jsdoc(raw: str) -> str {
+    let lines = raw.split("\n"); let kept: Vec<str> = []
+    for i in 0..lines.len() { let ln = lines[i].trim(); while ln.starts_with("*") { ln = ln[1..ln.len()].trim() }; if !ln.is_empty() { kept.push(ln.clone()) } }
+    sanitise_text(std.text.join(kept, "\n"), sightline.model.MAX_DOC_BYTES, true)
+}
+priv fn scr_match(st: ScrState, open_i: u64, end: u64, op: str, cl: str) -> u64 fails { sightline.model.GraphError } {
+    let d: u64 = 0; let i = open_i; let is_g = op == "<"; let line = st.tokens[open_i].line
+    let lim = if is_g && end - open_i > SCR_MAX_GEN_SCAN { open_i + SCR_MAX_GEN_SCAN } else { end }
+    while i < lim {
+        if is_g && (st.tokens[i].line != line || scr_is(st, i, end, .Punct, ";") || scr_is(st, i, end, .Punct, "{") || scr_is(st, i, end, .Punct, "}")) { return end }
+        if scr_is(st, i, end, .Punct, op) { d += 1; if d > SCR_MAX_DEPTH { fail .FileTooLarge } }
+        else if scr_is(st, i, end, .Punct, cl) { d -= 1; if d == 0 { return i } }; i += 1
+    }
+    end
+}
+priv fn scr_skip_bal(st: ScrState, i: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    if scr_is(st, i, end, .Punct, "{") { let c = scr_match(st, i, end, "{", "}")?; return if c < end { c + 1 } else { end } }
+    if scr_is(st, i, end, .Punct, "(") { let c = scr_match(st, i, end, "(", ")")?; return if c < end { c + 1 } else { end } }
+    if scr_is(st, i, end, .Punct, "[") { let c = scr_match(st, i, end, "[", "]")?; return if c < end { c + 1 } else { end } }
+    i
+}
+priv fn scr_scan_to(st: ScrState, start: u64, end: u64, stop: str, same_line: bool) -> u64 fails { sightline.model.GraphError } {
+    let i = start; let sl = if start < end { st.tokens[start].line } else { 0 }
+    while i < end && !scr_is(st, i, end, .Punct, stop) && !scr_is(st, i, end, .Punct, ";") && (!same_line || st.tokens[i].line == sl) { let j = scr_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 } }
+    i
+}
+priv fn scr_chain(st: ScrState, start: u64, end: u64) -> u64 {
+    if start >= end || st.tokens[start].kind != .Ident { return start }
+    let i = start + 1; while i + 1 < end && scr_is(st, i, end, .Punct, ".") && st.tokens[i + 1].kind == .Ident { i += 2 }; i
+}
+priv fn scr_rst(mut st: ScrState, fb: sightline.model.Visibility) { st.has_vis = false; st.pending_vis = fb; st.doc_lines = [] }
+priv fn scr_take_vis(mut st: ScrState, fb: sightline.model.Visibility) -> sightline.model.Visibility { let v = if st.has_vis { st.pending_vis } else { fb }; st.has_vis = false; st.pending_vis = fb; v }
+priv fn scr_join_qp(p: str, name: str) -> str { if p.is_empty() { name.clone() } else { "${p}.${name}" } }
+priv fn scr_push_sym(mut st: ScrState, name: str, qp: str, kind: sightline.model.SymbolKind, vis: sightline.model.Visibility, sl: u64, el: u64, sig: str, fields: Vec<str>, doc_ov: str, bs: u64, be: u64) -> sightline.model.SymbolId fails { sightline.model.GraphError } {
+    if st.symbols.len() >= sightline.model.MAX_SYMBOLS_PER_FILE { fail .TooManySymbols }
+    let clean = sanitise_text(name, sightline.model.MAX_NAME_BYTES, false); if clean.is_empty() { fail .EmptyValue }
+    let id = sightline.model.SymbolId.for_symbol(st.lang, st.path, clean, sl)?; let occ: u64 = 1
+    while st.used_ids.contains(id.value) { occ += 1; id = sightline.model.SymbolId.for_symbol(st.lang, st.path, "${clean}#${occ}", sl)? }
+    st.used_ids.push(id.value.clone())
+    let doc = if !doc_ov.is_empty() { st.doc_lines = []; sanitise_text(doc_ov, sightline.model.MAX_DOC_BYTES, true) } else { let j = std.text.join(st.doc_lines, "\n"); st.doc_lines = []; sanitise_text(j, sightline.model.MAX_DOC_BYTES, true) }
+    let bhash = if bs < be && be <= st.tokens.len() && st.tokens[bs].start <= st.tokens[be - 1].end { fnv1a_hex(st.source[st.tokens[bs].start..st.tokens[be - 1].end]) } else { fnv1a_hex(sig) }
+    let node = sightline.model.SymbolNode { id: id.clone(), name: clean, qualified_name: sanitise_text(scr_join_qp(qp, clean), sightline.model.MAX_ID_BYTES, false), kind: kind, visibility: vis, language: st.lang, path: st.path.clone(), start_line: sl, end_line: if el < sl { sl } else { el }, signature: sig.clone(), effects: sightline.model.EffectSet.empty(), fields: fields.clone(), doc: doc, body_hash: bhash }
+    st.symbols.push(move node); id
+}
+priv fn scr_push_imp(mut st: ScrState, target: str, alias: str, line: u64, rel: bool) fails { sightline.model.GraphError } {
+    if st.imports.len() >= sightline.model.MAX_IMPORTS_PER_FILE { fail .TooManyImports }
+    let clean = sanitise_text(target, sightline.model.MAX_PATH_BYTES, false)
+    if !clean.is_empty() { st.imports.push(sightline.model.ImportEdge.new(st.path, clean, sanitise_text(alias, sightline.model.MAX_NAME_BYTES, false), line, rel)?) }
+}
+priv fn scr_is_kw(name: str, is_ts: bool) -> bool {
+    if is_ts { return match name { "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "return" | "throw" | "try" | "catch" | "finally" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "function" | "class" | "import" | "export" | "const" | "let" | "var" | "in" | "of" | "instanceof" | "super" | "this" | "true" | "false" | "null" | "undefined" | "require" => true, _ => false } }
+    match name { "if" | "elif" | "else" | "for" | "while" | "return" | "raise" | "try" | "except" | "finally" | "with" | "as" | "def" | "class" | "import" | "from" | "pass" | "break" | "continue" | "yield" | "await" | "async" | "lambda" | "and" | "or" | "not" | "in" | "is" | "assert" | "del" | "global" | "nonlocal" | "True" | "False" | "None" => true, _ => false }
+}
+priv fn scr_record_call(mut st: ScrState, caller: sightline.model.SymbolId, i: u64, ce: u64, a: u64, end: u64, is_ts: bool) fails { sightline.model.GraphError } {
+    let callee = scr_hdr(st, i, ce, sightline.model.MAX_ID_BYTES); let ln = st.tokens[i].line
+    if is_ts && callee == "require" && a + 1 < end && st.tokens[a + 1].kind == .Str { let t = scr_unquote(scr_tt(st, a + 1)); scr_push_imp(mut st, t, "", ln, t.starts_with("."))?; return }
+    if callee.is_empty() || scr_is_kw(callee, is_ts) { return }
+    if st.calls.len() >= sightline.model.MAX_CALLS_PER_FILE { fail .TooManyCalls }
+    st.calls.push(sightline.model.CallEdge.new(caller, callee, .None, ln, false)?)
+}
+priv fn scr_scan_calls(mut st: ScrState, caller: sightline.model.SymbolId, start: u64, end: u64, is_ts: bool, bc: u64, depth: u64) fails { sightline.model.GraphError } {
+    if depth > SCR_MAX_DEPTH { fail .FileTooLarge }; let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if !is_ts && (scr_is(st, i, end, .Ident, "def") || scr_is(st, i, end, .Ident, "class")) { let nb = scr_py_block_end(st, i + 1, end, t.col); if nb > i && t.col > bc { i = nb; continue } }
+        if t.kind != .Ident || (i > start && scr_is(st, i - 1, end, .Punct, ".")) { i += 1; continue }
+        let ce = scr_chain(st, i, end); let a = ce
+        if is_ts && scr_is(st, a, end, .Punct, "<") { let gt = scr_match(st, a, end, "<", ">")?; if gt < end && scr_is(st, gt + 1, end, .Punct, "(") { a = gt + 1 } }
+        if scr_is(st, a, end, .Punct, "(") { scr_record_call(mut st, caller, i, ce, a, end, is_ts)?; i = a + 1; continue }
+        i = if ce > i { ce } else { i + 1 }
+    }
+}
+
+priv fn scr_ts_stream(mut st: ScrState, start: u64, end: u64, prefix: str, in_cls: bool, depth: u64) fails { sightline.model.GraphError } {
+    if depth > SCR_MAX_DEPTH { fail .FileTooLarge }; let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if t.kind == .Doc { let c = scr_clean_jsdoc(st.source[t.start..t.end]); if !c.is_empty() { st.doc_lines.push(c) }; i += 1; continue }
+        if scr_is(st, i, end, .Punct, "@") { let j = scr_chain(st, i + 1, end); i = if scr_is(st, j, end, .Punct, "(") { scr_skip_bal(st, j, end)? } else { j }; continue }
+        if t.kind == .Ident { let nx = scr_ts_id(mut st, i, end, prefix, in_cls, depth)?; i = if nx <= i { i + 1 } else { nx }; continue }
+        scr_rst(mut st, .Internal); let j = scr_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 }
+    }
+}
+priv fn scr_ts_id(mut st: ScrState, i: u64, end: u64, prefix: str, in_cls: bool, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    let w = scr_tt(st, i)
+    match w {
+        "export" => { st.pending_vis = .Public; st.has_vis = true; return scr_ts_export(mut st, i + 1, end, st.tokens[i].line)? },
+        "default" | "async" | "declare" | "abstract" | "readonly" | "static" | "override" => return i + 1,
+        "public" | "private" | "protected" => { st.pending_vis = if w == "public" { .Public } else if w == "private" { .Private } else { .Internal }; st.has_vis = true; return i + 1 },
+        "import" => return scr_ts_import(mut st, i, end)?,
+        "function" => return scr_ts_func(mut st, i, end, prefix, in_cls)?,
+        "class" | "interface" | "enum" | "namespace" | "module" => return scr_ts_block_decl(mut st, i, end, prefix, match w { "class" => .Struct, "interface" => .Interface, "enum" => .Enum, _ => .Module }, depth)?,
+        "type" => return scr_ts_type_alias(mut st, i, end, prefix)?,
+        "const" | "let" | "var" => return scr_ts_var(mut st, i, end, prefix, w == "const")?,
+        "describe" | "it" | "test" => { let tx = scr_ts_test(mut st, i, end, prefix, depth)?; if tx > i { return tx } },
+        _ => {},
+    }
+    if in_cls { return scr_ts_cls_member(mut st, i, end, prefix)? }; scr_rst(mut st, .Internal); i + 1
+}
+priv fn scr_ts_export(mut st: ScrState, i: u64, end: u64, line: u64) -> u64 fails { sightline.model.GraphError } {
+    let k = if scr_is(st, i, end, .Ident, "type") { i + 1 } else { i }
+    if i >= end || (!scr_is(st, k, end, .Punct, "{") && !scr_is(st, k, end, .Punct, "*")) { return i }
+    let j = if scr_is(st, k, end, .Punct, "{") { scr_skip_bal(st, k, end)? } else { k + 1 }
+    if scr_is(st, j, end, .Ident, "as") && j + 1 < end { j += 2 }
+    if scr_is(st, j, end, .Ident, "from") && j + 1 < end && st.tokens[j + 1].kind == .Str { let t = scr_unquote(scr_tt(st, j + 1)); scr_push_imp(mut st, t, "", line, t.starts_with("."))?; j += 2 }
+    scr_rst(mut st, .Internal); j
+}
+priv fn scr_ts_import(mut st: ScrState, kw: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let line = st.tokens[kw].line; scr_rst(mut st, .Internal); let i = kw + 1; let alias = ""
+    if i < end && st.tokens[i].kind == .Str { let t = scr_unquote(scr_tt(st, i)); scr_push_imp(mut st, t, "", line, t.starts_with("."))?; return i + 1 }
+    if scr_is(st, i, end, .Ident, "type") { i += 1 }
+    if i < end && st.tokens[i].kind == .Ident && !scr_is(st, i, end, .Ident, "from") { alias = scr_tt(st, i); i += 1; if scr_is(st, i, end, .Punct, ",") { i += 1 } }
+    if scr_is(st, i, end, .Punct, "*") && scr_is(st, i + 1, end, .Ident, "as") && i + 2 < end { alias = scr_tt(st, i + 2); i += 3 }
+    if scr_is(st, i, end, .Punct, "{") { i = scr_skip_bal(st, i, end)? }
+    if scr_is(st, i, end, .Ident, "from") && i + 1 < end && st.tokens[i + 1].kind == .Str { let t = scr_unquote(scr_tt(st, i + 1)); scr_push_imp(mut st, t, alias, line, t.starts_with("."))?; return i + 2 }
+    i
+}
+priv fn scr_ts_commit_fn(mut st: ScrState, name: str, kw: u64, bi: u64, end: u64, prefix: str, kind: sightline.model.SymbolKind, fb: sightline.model.Visibility) -> u64 fails { sightline.model.GraphError } {
+    let body = scr_is(st, bi, end, .Punct, "{"); let cl = if body { scr_match(st, bi, end, "{", "}")? } else { bi }
+    let be = if body && cl < end { cl + 1 } else { bi }
+    let id = scr_push_sym(mut st, name, prefix, kind, scr_take_vis(mut st, fb), st.tokens[kw].line, if body && cl < end { st.tokens[cl].line } else { st.tokens[kw].line }, scr_hdr(st, kw, bi, sightline.model.MAX_SIG_BYTES), [], "", bi, be)?
+    if body { scr_scan_calls(mut st, id, bi + 1, cl, true, 0, 0)?; return be }
+    if scr_is(st, bi, end, .Punct, ";") { bi + 1 } else { bi }
+}
+priv fn scr_ts_func(mut st: ScrState, kw: u64, end: u64, prefix: str, in_cls: bool) -> u64 fails { sightline.model.GraphError } {
+    let i = if scr_is(st, kw + 1, end, .Punct, "*") { kw + 2 } else { kw + 1 }
+    let name = if i < end && st.tokens[i].kind == .Ident { let n = scr_tt(st, i); i += 1; n } else { "default" }
+    scr_ts_commit_fn(mut st, name, kw, scr_scan_to(st, i, end, "{", false)?, end, prefix, if in_cls { .Method } else { .Function }, .Internal)?
+}
+priv fn scr_ts_fields(st: ScrState, op: u64, cl: u64, is_enum: bool) -> Vec<str> fails { sightline.model.GraphError } {
+    let out: Vec<str> = []; let i = op + 1
+    while i < cl && out.len() < sightline.model.MAX_FIELDS_PER_SYMBOL {
+        if st.tokens[i].kind == .Doc || scr_is(st, i, cl, .Punct, ";") || scr_is(st, i, cl, .Punct, ",") { i += 1; continue }
+        let s = i; let line = st.tokens[i].line
+        if is_enum && st.tokens[i].kind == .Ident { out.push(sanitise_text(scr_tt(st, i), sightline.model.MAX_SIG_BYTES, false)); i += 1 }
+        while i < cl && !scr_is(st, i, cl, .Punct, ",") && !scr_is(st, i, cl, .Punct, ";") && (is_enum || st.tokens[i].line == line) { let j = scr_skip_bal(st, i, cl)?; i = if j > i { j } else { i + 1 } }
+        if !is_enum { let txt = scr_hdr(st, s, i, sightline.model.MAX_SIG_BYTES); if !txt.is_empty() { out.push(txt) } }
+    }
+    out
+}
+priv fn scr_ts_block_decl(mut st: ScrState, kw: u64, end: u64, prefix: str, kind: sightline.model.SymbolKind, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    let has_n = kw + 1 < end && st.tokens[kw + 1].kind == .Ident
+    let name = if has_n { scr_tt(st, kw + 1) } else if kind == .Struct { "default" } else { scr_rst(mut st, .Internal); return kw + 1 }
+    let i = scr_scan_to(st, if has_n { kw + 2 } else { kw + 1 }, end, "{", false)?
+    let body = scr_is(st, i, end, .Punct, "{"); let cl = if body { scr_match(st, i, end, "{", "}")? } else { i }; let be = if body && cl < end { cl + 1 } else { i }
+    let fields = if body && (kind == .Interface || kind == .Enum) { scr_ts_fields(st, i, cl, kind == .Enum)? } else { [] }
+    let _ = scr_push_sym(mut st, name, prefix, kind, scr_take_vis(mut st, .Internal), st.tokens[kw].line, if body && cl < end { st.tokens[cl].line } else { st.tokens[kw].line }, scr_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), fields, "", i, be)?
+    if body && (kind == .Struct || kind == .Module) { scr_ts_stream(mut st, i + 1, cl, scr_join_qp(prefix, name), kind == .Struct, depth + 1)? }; be
+}
+priv fn scr_ts_cls_member(mut st: ScrState, i: u64, end: u64, prefix: str) -> u64 fails { sightline.model.GraphError } {
+    let k = if (scr_is(st, i, end, .Ident, "get") || scr_is(st, i, end, .Ident, "set")) && i + 1 < end && st.tokens[i + 1].kind == .Ident { i + 1 } else { i }
+    let name = scr_tt(st, k); let j = k + 1
+    if scr_is(st, j, end, .Punct, "<") { let gt = scr_match(st, j, end, "<", ">")?; if gt < end { j = gt + 1 } }
+    if !scr_is(st, j, end, .Punct, "(") { scr_rst(mut st, .Internal); return i + 1 }
+    scr_ts_commit_fn(mut st, name, i, scr_scan_to(st, scr_skip_bal(st, j, end)?, end, "{", true)?, end, prefix, .Method, .Public)?
+}
+priv fn scr_ts_type_alias(mut st: ScrState, kw: u64, end: u64, prefix: str) -> u64 fails { sightline.model.GraphError } {
+    if kw + 1 >= end || st.tokens[kw + 1].kind != .Ident { scr_rst(mut st, .Internal); return kw + 1 }
+    let i = scr_scan_to(st, kw + 2, end, ";", true)?; let line = st.tokens[kw].line
+    let _ = scr_push_sym(mut st, scr_tt(st, kw + 1), prefix, .TypeAlias, scr_take_vis(mut st, .Internal), line, line, scr_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), [], "", kw, i)?
+    if scr_is(st, i, end, .Punct, ";") { i + 1 } else { i }
+}
+priv fn scr_ts_var(mut st: ScrState, kw: u64, end: u64, prefix: str, is_const: bool) -> u64 fails { sightline.model.GraphError } {
+    if kw + 1 >= end || st.tokens[kw + 1].kind != .Ident { scr_rst(mut st, .Internal); return kw + 1 }
+    let name = scr_tt(st, kw + 1); let i = scr_scan_to(st, kw + 2, end, "=", true)?
+    if !scr_is(st, i, end, .Punct, "=") { scr_rst(mut st, .Internal); return i }
+    let rhs = if scr_is(st, i + 1, end, .Ident, "async") { i + 2 } else { i + 1 }
+    if scr_is(st, rhs, end, .Ident, "function") { return scr_ts_commit_fn(mut st, name, kw, scr_scan_to(st, rhs + 1, end, "{", false)?, end, prefix, .Function, .Internal)? }
+    let a = rhs; while a + 1 < end && st.tokens[a].line == st.tokens[rhs].line && !scr_is(st, a, end, .Punct, ";") {
+        if scr_is(st, a, end, .Punct, "=") && scr_is(st, a + 1, end, .Punct, ">") { return scr_ts_commit_fn(mut st, name, kw, a + 2, end, prefix, .Function, .Internal)? }
+        let j = scr_skip_bal(st, a, end)?; a = if j > a { j } else { a + 1 }
+    }
+    if !is_const { scr_rst(mut st, .Internal); return rhs }
+    let e = scr_scan_to(st, rhs, end, ";", true)?
+    let _ = scr_push_sym(mut st, name, prefix, .Const, scr_take_vis(mut st, .Internal), st.tokens[kw].line, st.tokens[kw].line, scr_hdr(st, kw, e, sightline.model.MAX_SIG_BYTES), [], "", kw, e)?
+    if scr_is(st, e, end, .Punct, ";") { e + 1 } else { e }
+}
+priv fn scr_ts_test(mut st: ScrState, kw: u64, end: u64, prefix: str, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    let is_suite = scr_is(st, kw, end, .Ident, "describe"); let i = kw + 1
+    if scr_is(st, i, end, .Punct, ".") && i + 1 < end && st.tokens[i + 1].kind == .Ident { i += 2 }
+    if !scr_is(st, i, end, .Punct, "(") || i + 1 >= end || st.tokens[i + 1].kind != .Str { return kw }
+    let cl_p = scr_match(st, i, end, "(", ")")?; if cl_p >= end { return kw }
+    let name = scr_unquote(scr_tt(st, i + 1)); if name.is_empty() { name = scr_tt(st, kw) }
+    let b = i + 2; while b < cl_p && !scr_is(st, b, cl_p, .Punct, "{") { b += 1 }
+    let body = scr_is(st, b, cl_p, .Punct, "{"); let cl = if body { scr_match(st, b, cl_p, "{", "}")? } else { b }
+    let id = scr_push_sym(mut st, name, prefix, .Test, .Private, st.tokens[kw].line, st.tokens[cl_p].line, scr_hdr(st, kw, i + 2, sightline.model.MAX_SIG_BYTES), [], "", b, if body && cl < cl_p { cl + 1 } else { b })?
+    if body { if is_suite { scr_ts_stream(mut st, b + 1, cl, scr_join_qp(prefix, name), false, depth + 1)? } else { scr_scan_calls(mut st, id, b + 1, cl, true, 0, 0)? } }
+    cl_p + 1
+}
+
+priv fn scr_py_vis(name: str) -> sightline.model.Visibility { if name.starts_with("__") && name.ends_with("__") && name.len() > 4 { .Public } else if name.starts_with("_") { .Private } else { .Public } }
+priv fn scr_py_is_const(name: str) -> bool { let up = false; for i in 0..name.len() { let b = name.byte(i); if b >= 0x61 && b <= 0x7a { return false }; if b >= 0x41 && b <= 0x5a { up = true } }; up }
+priv fn scr_py_block_end(st: ScrState, start: u64, end: u64, bc: u64) -> u64 { let i = start; while i < end { if st.tokens[i].col <= bc { return i }; i += 1 }; end }
+priv fn scr_py_stream(mut st: ScrState, start: u64, end: u64, prefix: str, in_cls: bool, depth: u64) fails { sightline.model.GraphError } {
+    if depth > SCR_MAX_DEPTH { fail .FileTooLarge }; let i = start
+    while i < end {
+        let t = st.tokens[i]
+        if scr_is(st, i, end, .Punct, "@") { i = scr_scan_to(st, i + 1, end, ":", true)?; if i == start { i += 1 }; continue }
+        if t.kind == .Ident { let nx = scr_py_id(mut st, i, end, prefix, in_cls, depth)?; i = if nx <= i { i + 1 } else { nx }; continue }
+        let j = scr_skip_bal(st, i, end)?; i = if j > i { j } else { i + 1 }
+    }
+}
+priv fn scr_py_id(mut st: ScrState, i: u64, end: u64, prefix: str, in_cls: bool, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    match scr_tt(st, i) {
+        "import" => scr_py_import(mut st, i, end)?, "from" => scr_py_from_import(mut st, i, end)?,
+        "async" => if scr_is(st, i + 1, end, .Ident, "def") { scr_py_block(mut st, i + 1, end, prefix, in_cls, i, false, depth)? } else { i + 1 },
+        "def" => scr_py_block(mut st, i, end, prefix, in_cls, i, false, depth)?,
+        "class" => scr_py_block(mut st, i, end, prefix, in_cls, i, true, depth)?,
+        "type" => scr_py_type_alias(mut st, i, end, prefix)?,
+        _ => if st.tokens[i].col == 0 && scr_py_is_const(scr_tt(st, i)) { scr_py_const(mut st, i, end, prefix)? } else { i + 1 },
+    }
+}
+priv fn scr_py_import(mut st: ScrState, kw: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let line = st.tokens[kw].line; let i = kw + 1
+    while i < end && st.tokens[i].line == line {
+        if scr_is(st, i, end, .Punct, ",") { i += 1; continue }; let ce = scr_chain(st, i, end); if ce == i { break }
+        let tgt = scr_hdr(st, i, ce, sightline.model.MAX_PATH_BYTES); let alias = ""; i = ce
+        if scr_is(st, i, end, .Ident, "as") && i + 1 < end && st.tokens[i + 1].kind == .Ident { alias = scr_tt(st, i + 1); i += 2 }
+        scr_push_imp(mut st, tgt, alias, line, false)?
+    }
+    i
+}
+priv fn scr_py_from_import(mut st: ScrState, kw: u64, end: u64) -> u64 fails { sightline.model.GraphError } {
+    let line = st.tokens[kw].line; let i = kw + 1; let dots = ""; while scr_is(st, i, end, .Punct, ".") { dots = "${dots}."; i += 1 }
+    let me = scr_chain(st, i, end); let base = "${dots}${if me > i { scr_hdr(st, i, me, sightline.model.MAX_PATH_BYTES) } else { "" }}"; let rel = !dots.is_empty(); i = me
+    if !scr_is(st, i, end, .Ident, "import") { return i }; i += 1
+    let paren = scr_is(st, i, end, .Punct, "("); let lim = if paren { scr_match(st, i, end, "(", ")")? } else { end }; if paren { i += 1 }
+    while i < lim && (paren || st.tokens[i].line == line) {
+        if scr_is(st, i, lim, .Punct, ",") { i += 1; continue }
+        if scr_is(st, i, lim, .Punct, "*") { scr_push_imp(mut st, "${base}.*", "", line, rel)?; i += 1; continue }
+        if st.tokens[i].kind != .Ident { break }; let nm = scr_tt(st, i); let alias = ""; i += 1
+        if scr_is(st, i, lim, .Ident, "as") && i + 1 < lim && st.tokens[i + 1].kind == .Ident { alias = scr_tt(st, i + 1); i += 2 }
+        scr_push_imp(mut st, if base.is_empty() || base.ends_with(".") { "${base}${nm}" } else { "${base}.${nm}" }, alias, line, rel)?
+    }
+    if paren && lim < end { lim + 1 } else { i }
+}
+priv fn scr_py_block(mut st: ScrState, kw: u64, end: u64, prefix: str, in_cls: bool, ss: u64, is_cls: bool, depth: u64) -> u64 fails { sightline.model.GraphError } {
+    if depth > SCR_MAX_DEPTH { fail .FileTooLarge }; if kw + 1 >= end || st.tokens[kw + 1].kind != .Ident { return kw + 1 }
+    let name = scr_tt(st, kw + 1); let bc = st.tokens[ss].col; let i = scr_scan_to(st, kw + 2, end, ":", false)?
+    if !scr_is(st, i, end, .Punct, ":") { return i }
+    let bs = i + 1; let be = scr_py_block_end(st, bs, end, bc); let has_doc = bs < be && st.tokens[bs].kind == .Str
+    let doc = if has_doc { sanitise_text(scr_unquote(scr_tt(st, bs)), sightline.model.MAX_DOC_BYTES, true) } else { "" }
+    let bi = if has_doc { bs + 1 } else { bs }; let is_t = !is_cls && (name.starts_with("test_") || name == "test")
+    let kind: sightline.model.SymbolKind = if is_cls { .Struct } else if is_t { .Test } else if in_cls { .Method } else { .Function }
+    let id = scr_push_sym(mut st, name, prefix, kind, if is_t { .Private } else { scr_py_vis(name) }, st.tokens[ss].line, if be > kw { st.tokens[be - 1].line } else { st.tokens[ss].line }, scr_hdr(st, ss, i, sightline.model.MAX_SIG_BYTES), [], doc, bs, be)?
+    if is_cls { scr_py_stream(mut st, bi, be, scr_join_qp(prefix, name), true, depth + 1)? } else { scr_scan_calls(mut st, id, bi, be, false, bc, depth + 1)? }; be
+}
+priv fn scr_py_type_alias(mut st: ScrState, kw: u64, end: u64, prefix: str) -> u64 fails { sightline.model.GraphError } {
+    if kw + 2 >= end || st.tokens[kw + 1].kind != .Ident || !scr_is(st, kw + 2, end, .Punct, "=") { return kw + 1 }
+    let name = scr_tt(st, kw + 1); let line = st.tokens[kw].line; let i = kw + 3; while i < end && st.tokens[i].line == line { i += 1 }
+    let _ = scr_push_sym(mut st, name, prefix, .TypeAlias, scr_py_vis(name), line, line, scr_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), [], "", kw, i)?; i
+}
+priv fn scr_py_const(mut st: ScrState, i: u64, end: u64, prefix: str) -> u64 fails { sightline.model.GraphError } {
+    let name = scr_tt(st, i); let line = st.tokens[i].line; let k = i + 1; let eq = false
+    while k < end && st.tokens[k].line == line { if scr_is(st, k, end, .Punct, "=") { eq = true }; let j = scr_skip_bal(st, k, end)?; k = if j > k { j } else { k + 1 } }
+    if eq { let _ = scr_push_sym(mut st, name, prefix, .Const, scr_py_vis(name), line, line, scr_hdr(st, i, k, sightline.model.MAX_SIG_BYTES), [], "", i, k)? }; k
+}
+priv fn scr_find_unique_sym(symbols: Vec<sightline.model.SymbolNode>, name: str) -> Option<sightline.model.SymbolId> {
+    let found: Option<sightline.model.SymbolId> = .None; let cnt: u64 = 0
+    for j in 0..symbols.len() { let sym = symbols[j]; if sym.name == name || sym.qualified_name == name { found = .Some(sym.id.clone()); cnt += 1 } }; if cnt == 1 { found } else { .None }
+}
+priv fn scr_resolve_calls(mut st: ScrState) {
+    for i in 0..st.calls.len() { let o = st.calls[i]; let t = scr_find_unique_sym(st.symbols, o.callee_name); if t.is_some() { st.calls[i] = sightline.model.CallEdge { caller: o.caller.clone(), callee_name: o.callee_name.clone(), callee_id: t, line: o.line, is_dynamic: o.is_dynamic } } }
+}

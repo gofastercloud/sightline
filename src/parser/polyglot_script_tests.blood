@@ -1,0 +1,264 @@
+/// Deterministic unit tests for TypeScript/JS and Python extractors in `sightline.parser`.
+namespace sightline.parser
+
+fn scr_test_find(fi: sightline.model.FileIndex, name: str) -> Option<view sightline.model.SymbolNode> {
+    for i in 0..fi.symbols.len() {
+        if fi.symbols[i].name == name { return fi.symbols.get_view(i) }
+    }
+    .None
+}
+
+fn scr_test_has_call(fi: sightline.model.FileIndex, caller_name: str, callee_name: str) -> bool {
+    for i in 0..fi.calls.len() {
+        let c = fi.calls[i]
+        if c.callee_name == callee_name && c.caller.value.contains(":${caller_name}:") { return true }
+    }
+    false
+}
+
+fn scr_test_has_import(fi: sightline.model.FileIndex, target: str, alias: str) -> bool {
+    for i in 0..fi.imports.len() {
+        let imp = fi.imports[i]
+        if imp.target == target && imp.alias == alias { return true }
+    }
+    false
+}
+
+test "typescript extracts exports imports docs classes arrows tests and calls" {
+    let src: Vec<str> = [
+        "import path from \"node:path\";",
+        "import * as fs from \"./fs\";",
+        "import type { Config } from \"./config\";",
+        "export { helper } from \"./util\";",
+        "// function phantomLine() {}",
+        "/* function phantomBlock() {} */",
+        "const raw = `function phantomTpl() {}`;",
+        "const re = /\"function phantomRe() {}\"/g;",
+        "export const MAX_ITEMS = 64;",
+        "export type JobId = string;",
+        "export enum Status { Idle, Running = 1, Done }",
+        "export interface Runner {",
+        "    name: string;",
+        "    retries: number;",
+        "}",
+        "/** Core worker service. */",
+        "export class Worker implements Runner {",
+        "    public run(id: string): boolean {",
+        "        const ok = helper(id);",
+        "        // ignoredComment()",
+        "        const msg = \"ignoredString()\";",
+        "        return ok && Boolean(msg);",
+        "    }",
+        "    private reset(): void { helper(\"reset\"); }",
+        "}",
+        "/** Computes a normalised id. */",
+        "export function helper(raw: string): boolean {",
+        "    const c = require(\"./legacy\");",
+        "    if (raw.length === 0) { return false; }",
+        "    return path.isAbsolute(raw) && fs.exists(c);",
+        "}",
+        "export const runArrow = async (x: string) => {",
+        "    return helper(x);",
+        "};",
+        "describe(\"worker suite\", () => {",
+        "    it(\"runs jobs\", () => {",
+        "        helper(\"job-1\");",
+        "    });",
+        "    test.skip(\"skips edge\", () => {",
+        "        runArrow(\"job-2\");",
+        "    });",
+        "});",
+    ]
+    let fi = parse_typescript("src/worker.ts", std.text.join(src, "\n"))?
+    assert(fi.language == .TypeScript)
+    assert(scr_test_find(fi, "phantomLine").is_none())
+    assert(scr_test_find(fi, "phantomBlock").is_none())
+    assert(scr_test_find(fi, "phantomTpl").is_none())
+    assert(scr_test_find(fi, "phantomRe").is_none())
+
+    assert(scr_test_has_import(fi, "node:path", "path"))
+    assert(scr_test_has_import(fi, "./fs", "fs"))
+    assert(scr_test_has_import(fi, "./config", ""))
+    assert(scr_test_has_import(fi, "./util", ""))
+    assert(scr_test_has_import(fi, "./legacy", ""))
+
+    let .Some(mx) = scr_test_find(fi, "MAX_ITEMS") else { assert(false); return }
+    assert(mx.kind == .Const)
+    assert(mx.visibility == .Public)
+
+    let .Some(jt) = scr_test_find(fi, "JobId") else { assert(false); return }
+    assert(jt.kind == .TypeAlias)
+
+    let .Some(st) = scr_test_find(fi, "Status") else { assert(false); return }
+    assert(st.kind == .Enum)
+    assert(st.fields.len() == 3)
+
+    let .Some(rn) = scr_test_find(fi, "Runner") else { assert(false); return }
+    assert(rn.kind == .Interface)
+    assert(rn.fields.len() == 2)
+
+    let .Some(wk) = scr_test_find(fi, "Worker") else { assert(false); return }
+    assert(wk.kind == .Struct)
+    assert(wk.visibility == .Public)
+    assert(wk.doc == "Core worker service.")
+
+    let .Some(rm) = scr_test_find(fi, "run") else { assert(false); return }
+    assert(rm.kind == .Method)
+    assert(rm.visibility == .Public)
+    assert(rm.qualified_name == "Worker.run")
+
+    let .Some(rs) = scr_test_find(fi, "reset") else { assert(false); return }
+    assert(rs.kind == .Method)
+    assert(rs.visibility == .Private)
+
+    let .Some(hl) = scr_test_find(fi, "helper") else { assert(false); return }
+    assert(hl.kind == .Function)
+    assert(hl.doc == "Computes a normalised id.")
+
+    let .Some(ar) = scr_test_find(fi, "runArrow") else { assert(false); return }
+    assert(ar.kind == .Function)
+
+    let .Some(ds) = scr_test_find(fi, "worker suite") else { assert(false); return }
+    assert(ds.kind == .Test)
+    let .Some(it1) = scr_test_find(fi, "runs jobs") else { assert(false); return }
+    assert(it1.kind == .Test)
+    assert(it1.qualified_name == "worker suite.runs jobs")
+    let .Some(it2) = scr_test_find(fi, "skips edge") else { assert(false); return }
+    assert(it2.kind == .Test)
+
+    assert(scr_test_has_call(fi, "run", "helper"))
+    assert(scr_test_has_call(fi, "run", "Boolean"))
+    assert(!scr_test_has_call(fi, "run", "ignoredComment"))
+    assert(!scr_test_has_call(fi, "run", "ignoredString"))
+    assert(scr_test_has_call(fi, "helper", "path.isAbsolute"))
+    assert(scr_test_has_call(fi, "helper", "fs.exists"))
+    assert(!scr_test_has_call(fi, "helper", "if"))
+    assert(scr_test_has_call(fi, "runArrow", "helper"))
+    assert(scr_test_has_call(fi, "runs jobs", "helper"))
+    assert(scr_test_has_call(fi, "skips edge", "runArrow"))
+
+    let resolved = false
+    for i in 0..fi.calls.len() {
+        if fi.calls[i].callee_name == "helper" && fi.calls[i].callee_id.is_some() { resolved = true }
+    }
+    assert(resolved)
+}
+
+test "typescript unterminated doc comment at EOF never inverts slice range" {
+    let fi1 = parse_typescript("src/eof1.ts", "x\n/**")?
+    assert(fi1.language == .TypeScript)
+    assert(fi1.symbols.is_empty())
+
+    let fi2 = parse_typescript("src/eof2.ts", "/**")?
+    assert(fi2.symbols.is_empty())
+
+    let fi3 = parse_typescript("src/eof3.ts", "/**/")?
+    assert(fi3.symbols.is_empty())
+
+    let fi4 = parse_typescript("src/eof4.ts", "export function ok() {}\n/** unclosed")?
+    assert(scr_test_find(fi4, "ok").is_some())
+}
+
+test "python extracts imports docstrings classes methods tests constants and calls" {
+    let src: Vec<str> = [
+        "import os, sys as system",
+        "from .utils import (",
+        "    normalise,",
+        "    format_id as fmt_id,",
+        ")",
+        "MAX_RETRIES = 3",
+        "type AliasName = str",
+        "# def phantom_cmt(): pass",
+        "NOTE = \"\"\"def phantom_doc(): pass\"\"\"",
+        "class Engine:",
+        "    \"\"\"Executes jobs deterministically.\"\"\"",
+        "    def run(self, job_id: str) -> str:",
+        "        \"\"\"Run one job.\"\"\"",
+        "        if not job_id:",
+        "            return \"\"",
+        "        return fmt_id(normalise(job_id))",
+        "    def _reset(self):",
+        "        pass",
+        "async def fetch_job(name: str) -> str:",
+        "    \"\"\"Fetch job payload.\"\"\"",
+        "    return normalise(name)",
+        "def test_engine_runs():",
+        "    \"\"\"Verify engine call chain.\"\"\"",
+        "    e = Engine()",
+        "    assert e.run(\"abc\") == \"abc\"",
+        "    fetch_job(\"abc\")",
+    ]
+    let fi = parse_python("src/engine.py", std.text.join(src, "\n"))?
+    assert(fi.language == .Python)
+    assert(scr_test_find(fi, "phantom_cmt").is_none())
+    assert(scr_test_find(fi, "phantom_doc").is_none())
+
+    assert(scr_test_has_import(fi, "os", ""))
+    assert(scr_test_has_import(fi, "sys", "system"))
+    assert(scr_test_has_import(fi, ".utils.normalise", ""))
+    assert(scr_test_has_import(fi, ".utils.format_id", "fmt_id"))
+    let rel_ok = false
+    for i in 0..fi.imports.len() {
+        if fi.imports[i].target == ".utils.normalise" && fi.imports[i].is_relative { rel_ok = true }
+    }
+    assert(rel_ok)
+
+    let .Some(mc) = scr_test_find(fi, "MAX_RETRIES") else { assert(false); return }
+    assert(mc.kind == .Const)
+    assert(mc.visibility == .Public)
+
+    let .Some(ta) = scr_test_find(fi, "AliasName") else { assert(false); return }
+    assert(ta.kind == .TypeAlias)
+
+    let .Some(eng) = scr_test_find(fi, "Engine") else { assert(false); return }
+    assert(eng.kind == .Struct)
+    assert(eng.doc == "Executes jobs deterministically.")
+
+    let .Some(rn) = scr_test_find(fi, "run") else { assert(false); return }
+    assert(rn.kind == .Method)
+    assert(rn.visibility == .Public)
+    assert(rn.qualified_name == "Engine.run")
+    assert(rn.doc == "Run one job.")
+
+    let .Some(rs) = scr_test_find(fi, "_reset") else { assert(false); return }
+    assert(rs.kind == .Method)
+    assert(rs.visibility == .Private)
+
+    let .Some(fj) = scr_test_find(fi, "fetch_job") else { assert(false); return }
+    assert(fj.kind == .Function)
+    assert(fj.doc == "Fetch job payload.")
+
+    let .Some(tb) = scr_test_find(fi, "test_engine_runs") else { assert(false); return }
+    assert(tb.kind == .Test)
+    assert(tb.visibility == .Private)
+    assert(tb.doc == "Verify engine call chain.")
+
+    assert(scr_test_has_call(fi, "run", "fmt_id"))
+    assert(scr_test_has_call(fi, "run", "normalise"))
+    assert(!scr_test_has_call(fi, "run", "if"))
+    assert(scr_test_has_call(fi, "fetch_job", "normalise"))
+    assert(scr_test_has_call(fi, "test_engine_runs", "Engine"))
+    assert(scr_test_has_call(fi, "test_engine_runs", "e.run"))
+    assert(scr_test_has_call(fi, "test_engine_runs", "fetch_job"))
+}
+
+test "script extractors fail closed on excessive nesting and serialise deterministically" {
+    let dollar = "$"
+    let open = "${dollar}{"
+    let deep_tpl = "const s = `${std.text.repeat(open, SCR_MAX_DEPTH + 2)}x`"
+    let r1 = try { let _ = parse_typescript("src/deep.ts", deep_tpl)?; true }
+    match r1 { .Ok(_) => assert(false), .Err(e) => assert(e == .FileTooLarge) }
+
+    let deep_ns = "${std.text.repeat("namespace a { ", SCR_MAX_DEPTH + 2)}x"
+    let r2 = try { let _ = parse_typescript("src/deep_ns.ts", deep_ns)?; true }
+    match r2 { .Ok(_) => assert(false), .Err(e) => assert(e == .FileTooLarge) }
+
+    let tf = parse_typescript("src/ping.ts", "export function ping() {}\ntest(\"pings\", () => { ping(); });\n")?
+    let pf = parse_python("src/ping.py", "def ping():\n    return 1\ndef test_ping():\n    ping()\n")?
+    let g = sightline.model.RepoGraph.new([tf, pf])?
+    let j = sightline.model.RepoGraph.to_json(g)?
+    assert(j.contains("\"TypeScript\""))
+    assert(j.contains("\"Python\""))
+    assert(j.contains("\"src/ping.ts\""))
+    assert(j.contains("\"src/ping.py\""))
+}
