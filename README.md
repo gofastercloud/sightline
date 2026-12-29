@@ -1,8 +1,8 @@
 # Sightline
 
-A tiny, security-first, zero-dependency polyglot AST symbol-graph and change-contract engine written in pure Blood (`0.0.25`) under the MIT licence.
+A tiny, security-first, zero-dependency polyglot AST symbol-graph and change-contract engine written in pure Blood (`0.0.26`) under the MIT licence.
 
-Sightline works identically across **Blood, Rust, Go, TypeScript/JavaScript, and Python** — zero language lock-in, zero external runtimes, sub-5 MB native binary target, and strict security confinement from day one.
+Sightline works identically across **Blood, Rust, Go, TypeScript/JavaScript, and Python** — zero language lock-in, zero external runtimes, **3.39 MB (3.24 MiB)** native binary with `--opt z --lto full` (32% under the 5 MB target), and strict security confinement from day one.
 
 ## Capabilities
 
@@ -17,7 +17,7 @@ Sightline works identically across **Blood, Rust, Go, TypeScript/JavaScript, and
 ```bash
 # Build, check, enforce layer rules, and run tests
 blood check && bandage && blood test
-blood build --opt -o sightline
+blood build --opt z --lto full -o sightline   # 3.39 MB (3.24 MiB) native binary
 ```
 
 ## CLI Reference
@@ -78,6 +78,19 @@ sightline mcp
 | `sightline_capsule` | Yes | Build a deterministic, byte-budgeted Signature Capsule |
 | `sightline_tests` | Yes | Select affected test files and test symbols |
 | `sightline_contract` | Yes | Verify effect monotonicity, export diff, test monotonicity, and secret taint |
+
+## Benchmarks & Binary Size
+
+Verified on macOS arm64 (Apple M5, Blood `0.0.26`, `--opt z --lto full`, 3.39 MB binary linking only `libSystem.B.dylib`; 3 cold + 5 warm runs). Reproduce with `./benchmarks/bench_sightline.sh`. Full methodology, binary size audit, real differing contract results, and live Telltale metric capture are recorded in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
+| Language | Corpus | Files | Symbols | Cold Median | Warm Median | Cache Hit | Peak RSS (Cold) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blood | `sightline (.)` | 27 | 815 | 84.35 ms | 14.96 ms | 100.0% | 13.12 MiB |
+| Go | Go stdlib `net/http` | 158 | 5,229 | 154.79 ms | 31.95 ms | 100.0% | 40.95 MiB |
+| TS/JS | `npm/lib` | 137 | 1,140 | 67.16 ms | 12.75 ms | 100.0% | 10.94 MiB |
+| Python | Python stdlib `asyncio` | 35 | 1,114 | 71.54 ms | 11.44 ms | 100.0% | 10.55 MiB |
+
+Capsule generation (`src/main.blood`): `13.50 ms`, `2,031 bytes` (within the `2,047`-byte budget). Affected-test selection (`src/analysis/closure.blood`): `13.69 ms` (5 test files, 35 tests). Real differing `contract` verification: `106.62 ms` clean (exit `0`, 0 violations) and `107.90 ms` violation (exit `1`, 5 violations; `1 ms` contract engine).
 
 ## Bundled Agent Skill
 
