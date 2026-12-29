@@ -1,0 +1,246 @@
+/// Live non-blocking Unix domain socket emitter for Telltale `POST /v1/ingest`.
+///
+/// Blood `0.0.26` `std.sys.Unix.connect(path)` exposes no non-blocking connect flag in
+/// stdlib; following BloodPool's production emitter, `send_uds_request` calls
+/// `std.sys.Unix.connect(socket_path)` and immediately switches the descriptor to
+/// non-blocking mode via `std.sys.Net.set_nonblocking(fd, true)` before bounded
+/// write, read, and close operations.
+namespace sightline.telemetry
+
+/// Maximum bytes read from a Telltale HTTP response status line and headers.
+const MAX_RESPONSE_BYTES: u64 = 4096
+/// Nanoseconds per millisecond for monotonic deadline calculations.
+const NS_PER_MS: u64 = 1_000_000
+/// Content type expected by Telltale's form-encoded ingest endpoint.
+pub const FORM_CONTENT_TYPE: str = "application/x-www-form-urlencoded"
+
+/// Maps a Sightline `MetricKind` to the form-encoded ingest kind (`gauge` or `counter`).
+pub fn metric_kind_form(kind: MetricKind) -> str {
+    match kind {
+        .Counter => "counter",
+        .Gauge | .HistogramMs => "gauge",
+    }
+}
+
+/// Builds a validated form-encoded ingest body (`name=<metric>&value=<num>&kind=gauge|counter`).
+/// Returns `None` when the metric name fails `sightline_*` validation.
+pub fn build_form_ingest_body(sample: MetricSample) -> Option<str> {
+    if !is_valid_metric_name(sample.name) { return .None }
+    let kind = metric_kind_form(sample.kind)
+    .Some("name=${sample.name}&value=${sample.value}&kind=${kind}")
+}
+
+/// Frames a single metric sample as a bounded HTTP/1.1 form-encoded `POST /v1/ingest` request.
+pub fn build_form_ingest_request(sample: MetricSample, max_request_bytes: u64) -> Option<str> {
+    let .Some(body) = build_form_ingest_body(sample) else { return .None }
+    let limit = if max_request_bytes == 0 || max_request_bytes > MAX_REQUEST_BYTES { MAX_REQUEST_BYTES } else { max_request_bytes }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 160)
+    out.push_str("POST ${INGEST_PATH} HTTP/1.1\r\n")
+    out.push_str("Host: telltale.local\r\n")
+    out.push_str("Content-Type: ${FORM_CONTENT_TYPE}\r\n")
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if out.len() + body.len() > limit { return .None }
+    out.push_str(body)
+    let text = out.to_str() catch { _ => return .None }
+    .Some(text)
+}
+
+/// Parses the 3-digit HTTP status code from a response status line (e.g. `HTTP/1.1 200 OK\r\n`).
+pub fn parse_http_status_code(resp: [u8]) -> Option<u64> {
+    // Minimum valid prefix: "HTTP/1.1 200" (12 bytes).
+    if resp.len() < 12 { return .None }
+    if resp[0] != 72u8 || resp[1] != 84u8 || resp[2] != 84u8 || resp[3] != 80u8 || resp[4] != 47u8 {
+        return .None
+    }
+    let idx: u64 = 5
+    while idx < resp.len() && resp[idx] != 32u8 {
+        if resp[idx] == 10u8 || resp[idx] == 13u8 { return .None }
+        idx += 1
+    }
+    while idx < resp.len() && resp[idx] == 32u8 {
+        idx += 1
+    }
+    if idx + 3 > resp.len() { return .None }
+    let d0 = resp[idx]
+    let d1 = resp[idx + 1]
+    let d2 = resp[idx + 2]
+    if !is_ascii_digit(d0) || !is_ascii_digit(d1) || !is_ascii_digit(d2) { return .None }
+    if idx + 3 < resp.len() {
+        let next = resp[idx + 3]
+        if next != 32u8 && next != 13u8 && next != 10u8 { return .None }
+    }
+    let code = (d0 - 48u8).to_u64() * 100 + (d1 - 48u8).to_u64() * 10 + (d2 - 48u8).to_u64()
+    if code < 100 || code > 599 { return .None }
+    .Some(code)
+}
+
+/// Maps an HTTP status code to `.Sent` on `2xx` and `.Rejected` on `4xx`/`5xx` or other codes.
+pub fn classify_http_status(code: u64) -> EmitOutcome {
+    if code >= 200 && code < 300 { return .Sent }
+    .Rejected
+}
+
+/// Computes remaining monotonic nanoseconds before `start_ns + timeout_ns`, or `None` when expired.
+fn remaining_timeout_ns(start_ns: u64, now_ns: u64, timeout_ns: u64) -> Option<u64> {
+    if timeout_ns == 0 { return .None }
+    if now_ns < start_ns { return .Some(timeout_ns) }
+    let elapsed_ns = now_ns - start_ns
+    if elapsed_ns >= timeout_ns { return .None }
+    .Some(timeout_ns - elapsed_ns)
+}
+
+/// Sends a bounded HTTP request over a live UDS connection using non-blocking write/read/close.
+///
+/// Connects via `std.sys.Unix.connect`, immediately enables `set_nonblocking(fd, true)`,
+/// writes the full request and reads up to `MAX_RESPONSE_BYTES` under a monotonic deadline
+/// derived from `timeout_ms` using `std.sys.Poll` readiness waits, and closes `fd`.
+pub fn send_uds_request(socket_path: str, request: [u8], timeout_ms: u64) -> EmitOutcome needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if !validate_socket_path(socket_path) { return .InvalidPath }
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS { return .TimedOut }
+    if request.len() == 0 || request.len() > MAX_REQUEST_BYTES { return .PayloadTooLarge }
+
+    let start_ns = std.sys.Clock.now()
+    let timeout_ns = timeout_ms * NS_PER_MS
+
+    let fd = std.sys.Unix.connect(socket_path) catch { _ => return .TransportUnavailable }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => return .TransportUnavailable }
+
+    let tx = std.bytes.Bytes.with_capacity(request.len())
+    tx.push_bytes(request)
+    let write_outcome = write_all_nonblocking(fd, tx, start_ns, timeout_ns)
+    if write_outcome != .Sent { return write_outcome }
+
+    read_status_nonblocking(fd, start_ns, timeout_ns)
+}
+
+/// Checks policy/0700 rules and emits each valid metric as a form-encoded `POST /v1/ingest`.
+///
+/// Returns `.Sent` when all valid metrics receive `2xx`, `.Rejected` when any receives
+/// `4xx`/`5xx` (without transport failure), or the corresponding fail-closed outcome.
+pub fn emit_sightline_metrics_live(cfg: TelltaleConfig, samples: [MetricSample]) -> EmitOutcome needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if !cfg.enabled { return .Disabled }
+    if !validate_socket_path(cfg.socket_path) { return .InvalidPath }
+    if cfg.require_mode_0700 && !check_uds_parent_0700(cfg.socket_path) { return .InsecureEndpoint }
+    if samples.len() == 0 { return .NoValidMetrics }
+
+    let timeout_ms = clamp_timeout_ms(cfg.timeout_ms)
+    let emitted: u64 = 0
+    let saw_rejected = false
+    for i in 0..samples.len() {
+        if emitted >= MAX_METRICS_PER_BATCH { break }
+        let s = samples[i]
+        let .Some(req) = build_form_ingest_request(s, MAX_REQUEST_BYTES) else { continue }
+        emitted += 1
+        let raw: [u8] = req
+        let outcome = send_uds_request(cfg.socket_path, raw, timeout_ms)
+        match outcome {
+            .Sent => {},
+            .Rejected => saw_rejected = true,
+            other => return other,
+        }
+    }
+    if emitted == 0 { return .NoValidMetrics }
+    if saw_rejected { return .Rejected }
+    .Sent
+}
+
+priv fn wait_fd_ready(
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    start_ns: u64,
+    timeout_ns: u64,
+) -> EmitOutcome needs { std.sys.Poll, std.sys.Clock } {
+    let .Some(initial_rem) = remaining_timeout_ns(start_ns, std.sys.Clock.now(), timeout_ns) else {
+        return .TimedOut
+    }
+    let poller = std.sys.Poll.open() catch { _ => return .TransportUnavailable }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch {
+        _ => return .TransportUnavailable
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let wait_ns = initial_rem
+    while true {
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) catch {
+            _ => return .TransportUnavailable
+        }
+        if ready > 0 { return .Sent }
+        if !poller.was_interrupted() { return .TimedOut }
+        let .Some(next_rem) = remaining_timeout_ns(start_ns, std.sys.Clock.now(), timeout_ns) else {
+            return .TimedOut
+        }
+        wait_ns = next_rem
+    }
+    .TimedOut
+}
+
+priv fn write_all_nonblocking(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    start_ns: u64,
+    timeout_ns: u64,
+) -> EmitOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let offset: u64 = 0
+    while offset < tx.len() {
+        let written = std.sys.Net.send_from(fd, tx, offset) catch {
+            err => {
+                if err.kind == .WouldBlock {
+                    let wait_out = wait_fd_ready(fd, std.sys.Interest.of(.Writable), start_ns, timeout_ns)
+                    if wait_out != .Sent { return wait_out }
+                    continue
+                }
+                return .TransportUnavailable
+            }
+        }
+        if written == 0 {
+            let wait_out = wait_fd_ready(fd, std.sys.Interest.of(.Writable), start_ns, timeout_ns)
+            if wait_out != .Sent { return wait_out }
+            continue
+        }
+        offset += written
+        if offset < tx.len() && remaining_timeout_ns(start_ns, std.sys.Clock.now(), timeout_ns).is_none() {
+            return .TimedOut
+        }
+    }
+    .Sent
+}
+
+priv fn read_status_nonblocking(
+    fd: std.os.Fd,
+    start_ns: u64,
+    timeout_ns: u64,
+) -> EmitOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let resp = std.bytes.Bytes.with_capacity(256)
+    while resp.len() < MAX_RESPONSE_BYTES {
+        let remaining = MAX_RESPONSE_BYTES - resp.len()
+        let n = std.sys.Net.recv_upto(fd, mut resp, remaining) catch {
+            err => {
+                if err.kind == .WouldBlock {
+                    let wait_out = wait_fd_ready(fd, std.sys.Interest.of(.Readable), start_ns, timeout_ns)
+                    if wait_out != .Sent { return wait_out }
+                    continue
+                }
+                break
+            }
+        }
+        if n == 0 { break }
+        match parse_http_status_code(resp.view_of()) {
+            .Some(code) => return classify_http_status(code),
+            .None => {},
+        }
+        if remaining_timeout_ns(start_ns, std.sys.Clock.now(), timeout_ns).is_none() {
+            return .TimedOut
+        }
+    }
+    match parse_http_status_code(resp.view_of()) {
+        .Some(code) => classify_http_status(code),
+        .None => if resp.len() == 0 { .TransportUnavailable } else { .Rejected },
+    }
+}
+
+priv fn is_ascii_digit(ch: u8) -> bool {
+    ch >= 48u8 && ch <= 57u8
+}

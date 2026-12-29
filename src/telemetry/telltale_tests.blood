@@ -1,5 +1,5 @@
-/// Deterministic unit tests for `sightline.telemetry` Telltale emitter.
-/// Uses mock transports and virtual env/fs layers; zero wall-clock sleeps or live sockets.
+/// Deterministic unit and live temp-UDS tests for `sightline.telemetry` Telltale emitter.
+/// Uses mock transports, virtual env/fs layers, and event-synced temp UDS servers; zero sleeps.
 namespace sightline.telemetry
 
 struct MockTransport {
@@ -242,13 +242,147 @@ test "default BoundedUnixTransport fails closed without blocking connect" {
     assert(t.send_frame("/run/user/1000/telltale.sock", [], 50) == .PayloadTooLarge)
     assert(t.send_frame("/run/user/1000/telltale.sock", raw, 50) == .TransportUnavailable)
 
-    provide { std.sys.MemFs() } {
+    provide { std.sys.MemFs(), std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Poll.Test } {
         let cfg = TelltaleConfig.new("/run/user/1000/telltale.sock", 50)
         let m = mock_with_reply(.Sent)
         let samples: Vec<MetricSample> = [metric_capsule_bytes(512, 3000)]
         assert(emit_batch_checked(cfg, samples, mut m) == .InsecureEndpoint)
         assert(m.calls == 0)
+        assert(emit_sightline_metrics_live(cfg, samples) == .InsecureEndpoint)
+        assert(emit_sightline_metrics_live(TelltaleConfig.disabled(), samples) == .Disabled)
         emit_sightline_metrics(cfg, samples)
         emit_sightline_metrics(TelltaleConfig.disabled(), samples)
+    }
+}
+
+fn spawn_uds_reply_server(sock_path: str, status_line: str, req_out_path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "import socket,sys\np,st,out=sys.argv[1],sys.argv[2],sys.argv[3]\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.bind(p)\ns.listen(1)\nsys.stdout.write('R\\n')\nsys.stdout.flush()\nc,_=s.accept()\nd=b''\nwhile b'\\r\\n\\r\\n' not in d:\n ch=c.recv(4096)\n if not ch: break\n d+=ch\nh,_,r=d.partition(b'\\r\\n\\r\\n')\ncl=0\nfor ln in h.split(b'\\r\\n'):\n if ln.lower().startswith(b'content-length:'): cl=int(ln.split(b':',1)[1].strip())\nwhile len(r)<cl:\n ch=c.recv(4096)\n if not ch: break\n r+=ch\nb=b'ok' if st.startswith('2') else b'err'\nc.sendall(f'HTTP/1.1 {st}\\r\\nContent-Length: {len(b)}\\r\\nConnection: close\\r\\n\\r\\n'.encode()+b)\nc.close()\ns.close()\nopen(out,'wb').write(d if len(r)>=cl else h+b'\\r\\n\\r\\n'+r)\n"
+    let cmd = std.sys.Command {
+        program: "python3",
+        args: ["-u", "-c", script, sock_path.clone(), status_line.clone(), req_out_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let ready = std.bytes.Bytes.with_capacity(16)
+    while ready.len() == 0 {
+        let n = child.read_stdout_some(mut ready) catch {
+            err => {
+                child.abort()
+                fail err
+            }
+        }
+        if n == 0 {
+            child.abort()
+            fail std.sys.IoError { kind: .UnexpectedEof, path: sock_path.clone() }
+        }
+    }
+    child
+}
+
+fn run_uds_form_roundtrip(status_line: str, sample: MetricSample) -> (EmitOutcome, str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer { let _ = try tmp.close() }
+    let sock_dir = "${tmp.path()}/d"
+    std.sys.Fs.create_dir_mode(sock_dir, 0o700u32)?
+    let sock_path = "${sock_dir}/s"
+    let req_out = "${tmp.path()}/req.txt"
+    assert(sock_path.len() <= MAX_SOCKET_PATH_BYTES)
+
+    let child = spawn_uds_reply_server(sock_path, status_line, req_out)?
+    let cfg = TelltaleConfig.new(sock_path, 500)
+    let outcome = emit_sightline_metrics_live(cfg, [sample.clone()])
+    let output = child.close()?
+    assert(output.status == .Code { code: 0u8 })
+    let raw_req = std.sys.Fs.read(req_out)?
+    let req_text = std.text.from_utf8(raw_req) catch { _ => "" }
+    (outcome, req_text)
+}
+
+test "form ingest framing and HTTP status classification behave deterministically" {
+    let g = metric_files_indexed(7, 100)
+    let c = metric_contract_violations_total(3, 101)
+    let h = metric_index_ms(42, 102)
+    assert(build_form_ingest_body(g) == .Some("name=sightline_files_indexed&value=7&kind=gauge"))
+    assert(build_form_ingest_body(c) == .Some("name=sightline_contract_violations_total&value=3&kind=counter"))
+    assert(build_form_ingest_body(h) == .Some("name=sightline_index_ms&value=42&kind=gauge"))
+
+    let bad = MetricSample { name: "foreign", kind: .Gauge, value: 1, timestamp_ms: 0, labels: [] }
+    assert(build_form_ingest_body(bad).is_none())
+    assert(build_form_ingest_request(bad, MAX_REQUEST_BYTES).is_none())
+
+    let .Some(req) = build_form_ingest_request(g, MAX_REQUEST_BYTES) else {
+        assert(false)
+        return
+    }
+    assert(req.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+    assert(req.contains("Content-Type: application/x-www-form-urlencoded\r\n"))
+    assert(req.ends_with("name=sightline_files_indexed&value=7&kind=gauge"))
+
+    assert(parse_http_status_code("HTTP/1.1 200 OK\r\n") == .Some(200))
+    assert(parse_http_status_code("HTTP/1.0 204 No Content\n") == .Some(204))
+    assert(parse_http_status_code("HTTP/1.1 400 Bad Request\r\n") == .Some(400))
+    assert(parse_http_status_code("HTTP/1.1 503 Unavailable") == .Some(503))
+    assert(parse_http_status_code("HTTP/1.1 99 Bad").is_none())
+    assert(parse_http_status_code("HTTP/1.1 2000 Bad").is_none())
+    assert(parse_http_status_code("not-http").is_none())
+
+    assert(classify_http_status(200) == .Sent)
+    assert(classify_http_status(204) == .Sent)
+    assert(classify_http_status(400) == .Rejected)
+    assert(classify_http_status(500) == .Rejected)
+}
+
+test "remaining_timeout_ns enforces monotonic deadline and handles skew" {
+    assert(remaining_timeout_ns(1000, 1000, 500) == .Some(500))
+    assert(remaining_timeout_ns(1000, 1200, 500) == .Some(300))
+    assert(remaining_timeout_ns(1000, 1500, 500).is_none())
+    assert(remaining_timeout_ns(1000, 1900, 500).is_none())
+    assert(remaining_timeout_ns(1000, 900, 500) == .Some(500))
+    assert(remaining_timeout_ns(1000, 1000, 0).is_none())
+}
+
+test "live temp-UDS round-trip returns Sent on HTTP 200 and Rejected on HTTP 400" {
+    provide { std.sys.Host } {
+        let (ok_outcome, ok_req) = run_uds_form_roundtrip("200 OK", metric_files_indexed(7, 1000))?
+        assert(ok_outcome == .Sent)
+        assert(ok_req.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+        assert(ok_req.contains("Content-Type: application/x-www-form-urlencoded\r\n"))
+        assert(ok_req.ends_with("\r\n\r\nname=sightline_files_indexed&value=7&kind=gauge"))
+
+        let (rej_outcome, rej_req) = run_uds_form_roundtrip("400 Bad Request", metric_contract_violations_total(3, 1001))?
+        assert(rej_outcome == .Rejected)
+        assert(rej_req.ends_with("\r\n\r\nname=sightline_contract_violations_total&value=3&kind=counter"))
+    }
+}
+
+test "live UDS emitter fails closed on non-0700 directory and missing socket" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "u")?
+        defer { let _ = try tmp.close() }
+        let open_dir = "${tmp.path()}/o"
+        std.sys.Fs.create_dir_mode(open_dir, 0o755u32)?
+        let missing_sock = "${open_dir}/m"
+        let samples: Vec<MetricSample> = [metric_index_ms(5, 2000)]
+
+        assert(emit_sightline_metrics_live(TelltaleConfig.new(missing_sock, 100), samples) == .InsecureEndpoint)
+        let unchecked = TelltaleConfig {
+            enabled: true,
+            socket_path: missing_sock,
+            timeout_ms: 100,
+            max_payload_bytes: MAX_PAYLOAD_BYTES,
+            require_mode_0700: false,
+        }
+        assert(emit_sightline_metrics_live(unchecked, samples) == .TransportUnavailable)
     }
 }

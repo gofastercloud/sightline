@@ -180,19 +180,21 @@ pub enum EmitOutcome {
 
 /// Transport seam isolating actual UDS delivery from framing and policy logic.
 ///
-/// Blood `0.0.25` `std.sys.Unix` exposes only a blocking `connect(path)` without a
-/// non-blocking `connect_start` or writability deadline check. Because calling blocking
-/// `Unix.connect` can hang indefinitely on a full listener backlog, production callers
-/// must keep socket transport behind this seam and enforce `timeout_ms` strictly.
+/// Blood `0.0.26` `std.sys.Unix` exposes `connect(path)` without a non-blocking
+/// `SOCK_NONBLOCK` connect flag or `connect_start` helper, so the production live
+/// sender in `telltale_uds.blood` calls `std.sys.Unix.connect(socket_path)` followed
+/// immediately by `std.sys.Net.set_nonblocking(fd, true)` with bounded write, read,
+/// and close (matching BloodPool's production emitter). This pure trait seam keeps
+/// framing and policy unit tests deterministic without live socket I/O.
 pub trait TelltaleTransport {
     fn send_frame(mut transport: Self, socket_path: str, request: [u8], timeout_ms: u64) -> EmitOutcome
 }
 
-/// Default fail-closed UDS transport stub for Blood `0.0.25`.
+/// Pure fail-closed transport stub retained for deterministic unit tests.
 ///
-/// Performs a single-try bounded validation check and returns `TransportUnavailable`
-/// instead of calling blocking `std.sys.Unix.connect`. Replace with a non-blocking
-/// `O_NONBLOCK` + writability-deadline implementation once stdlib adds non-blocking UDS.
+/// Performs single-try bounded validation checks and returns `TransportUnavailable`
+/// without performing socket I/O. Production CLI emission calls
+/// `emit_sightline_metrics_live` in `telltale_uds.blood` instead.
 @derive(Copy, Eq, Show)
 pub struct BoundedUnixTransport {}
 
@@ -202,7 +204,7 @@ impl TelltaleTransport for BoundedUnixTransport {
         if !validate_socket_path(socket_path) { return .InvalidPath }
         if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS { return .TimedOut }
         if request.len() == 0 || request.len() > MAX_REQUEST_BYTES { return .PayloadTooLarge }
-        // Intentionally avoids blocking `std.sys.Unix.connect` (unavailable non-blocking in 0.0.25).
+        // Pure unit-test stub; live emission uses `telltale_uds.blood` (Unix.connect + set_nonblocking).
         .TransportUnavailable
     }
 }
@@ -304,11 +306,10 @@ pub fn emit_batch_checked<T: TelltaleTransport>(cfg: TelltaleConfig, samples: [M
     emit_batch(cfg, samples, mut transport)
 }
 
-/// Silent fire-and-forget entrypoint using the fail-closed default transport stub.
-/// Guaranteed never to block, panic, or write diagnostics when Telltale is unavailable.
-pub fn emit_sightline_metrics(cfg: TelltaleConfig, samples: [MetricSample]) needs { std.sys.Fs } {
-    let transport = BoundedUnixTransport {}
-    let _ = emit_batch_checked(cfg, samples, mut transport)
+/// Silent fire-and-forget entrypoint dispatching form-encoded metrics over live UDS.
+/// Degrades silently to a no-op whenever Telltale is disabled, absent, or not `0700`.
+pub fn emit_sightline_metrics(cfg: TelltaleConfig, samples: [MetricSample]) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let _ = emit_sightline_metrics_live(cfg, samples)
 }
 
 fn serialise_single_sample(mut out: std.bytes.Bytes, s: MetricSample, json_opts: std.json.PutStrOptions) {

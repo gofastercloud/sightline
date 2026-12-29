@@ -70,12 +70,12 @@ struct CliDaemonOutput {
 }
 
 /// CLI process entrypoint returning exit status `0` on success or non-zero on failure.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     run_cli(std.os.args())
 }
 
 /// Parses and executes `raw_args`, returning `0` on success and non-zero on any failure.
-pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let tel_cfg = sightline.telemetry.resolve_config(raw_args)
     let cmd = parse_cli(raw_args) catch {
         err => {
@@ -262,7 +262,7 @@ priv fn parse_doctor_args(args: [str]) -> DoctorCmdArgs fails { CliError } {
     out
 }
 
-priv fn exec_command(cmd: CliCommand, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+priv fn exec_command(cmd: CliCommand, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     match cmd {
         .Help => write_line(usage_text()),
         .Version => write_line("${version_banner()}\n"),
@@ -303,7 +303,7 @@ priv fn scope_opts(a: ScopeCmdArgs) -> sightline.analysis.ClosureOptions {
     }
 }
 
-priv fn cmd_index(a: IndexCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_index(a: IndexCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let start_ns = std.sys.Clock.now()
     let res = sightline.index.index_repo(a.repo, a.db, resolve_limits(a.max_files, a.max_file_bytes, a.max_dir_depth)) catch {
         err => return fail_msg("index_failed: ${err}"),
@@ -351,7 +351,7 @@ priv fn cmd_closure(a: ScopeCmdArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     write_json(closure)
 }
 
-priv fn cmd_capsule(a: CapsuleCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_capsule(a: CapsuleCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let res = sightline.index.index_repo(a.repo, a.db, sightline.index.IndexLimits.default()) catch { err => return fail_msg("index_failed: ${err}") }
     let closure = sightline.analysis.compute_impact_closure(res.graph, a.owned, sightline.analysis.ClosureOptions.default()) catch { err => return fail_msg("closure_failed: ${err}") }
     let req = sightline.analysis.CapsuleRequest { task_id: a.task_id, tree_sha: a.tree_sha.clone(), owned_files: a.owned.clone(), budget_bytes: a.budget_bytes }
@@ -380,7 +380,7 @@ priv fn load_target(target: str, db_path: str) -> (sightline.model.RepoGraph, Ve
     (res.graph, sources)
 }
 
-priv fn cmd_contract(a: ContractCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_contract(a: ContractCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let before_db = if a.db == ":memory:" { ":memory:" } else { "${a.db}.before" }
     let after_db = if a.db == ":memory:" { ":memory:" } else { "${a.db}.after" }
     let (bg, bs) = load_target(a.before, before_db) catch { e => return fail_msg(e.msg) }
