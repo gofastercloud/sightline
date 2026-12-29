@@ -1,0 +1,365 @@
+/// Token-budgeted Signature Capsule generator (`<2 KiB` default budget).
+///
+/// Emits deterministic JSON capsules containing exact symbol signatures, struct fields,
+/// effect sets, and blast-radius summaries. Deduplicates candidate paths in `O(N log N)`
+/// via `std.BTreeMap<str, bool>` and measures byte budgets via the single canonical
+/// `serialise_capsule` encoder so `serialised_bytes` always equals exact wire length.
+namespace sightline.analysis
+
+/// Default capsule byte budget strictly below 2 KiB (`2048` bytes).
+pub const DEFAULT_CAPSULE_BUDGET_BYTES: u64 = 2047
+/// Hard upper bound on configurable capsule budgets.
+pub const MAX_CAPSULE_BUDGET_BYTES: u64 = 65536
+const MAX_TREE_SHA_BYTES: u64 = 128
+
+/// Input parameters describing the task scope and byte budget for a capsule.
+@derive(Eq, Show, std.Json)
+pub struct CapsuleRequest {
+    pub task_id: u64
+    pub tree_sha: str
+    pub owned_files: Vec<str>
+    pub budget_bytes: u64
+}
+
+/// Deterministic, budget-bounded Signature Capsule ready for LLM context injection.
+@derive(Eq, Show, std.Json)
+pub struct SignatureCapsule {
+    pub task_id: u64
+    pub tree_sha: str
+    pub owned_files: Vec<str>
+    pub signatures_map: str
+    pub signatures_truncated: bool
+    pub blast_radius_summary: str
+    pub blast_radius_truncated: bool
+    pub omitted_files: u64
+    pub serialised_bytes: u64
+    pub truncated: bool
+}
+
+priv struct SigPackState {
+    lines: Vec<str>
+    sig_truncated: bool
+    omitted_files: u64
+    budget: u64
+}
+
+/// Single canonical JSON serialiser shared by production budget checks and tests.
+pub fn serialise_capsule(cap: SignatureCapsule) -> str {
+    std.json.encode(cap)
+}
+
+/// Measures the exact encoded UTF-8 byte length of `cap` under `serialise_capsule`.
+pub fn measure_capsule_bytes(cap: SignatureCapsule) -> u64 {
+    serialise_capsule(cap).len()
+}
+
+/// Formats a single symbol with its exact signature, struct fields, and effect sets.
+pub fn format_symbol_entry(sym: sightline.model.SymbolNode) -> str {
+    let parts: Vec<str> = [collapse_ws(sym.signature)]
+    if !sym.fields.is_empty() {
+        let fields_clean: Vec<str> = []
+        for i in 0..sym.fields.len() { fields_clean.push(collapse_ws(sym.fields[i])) }
+        parts.push("{${std.text.join(fields_clean, "; ")}}")
+    }
+    if !sym.effects.needs.is_empty() {
+        parts.push("needs{${std.text.join(sym.effects.needs, ",")}}")
+    }
+    if !sym.effects.fails.is_empty() {
+        parts.push("fails{${std.text.join(sym.effects.fails, ",")}}")
+    }
+    std.text.join(parts, " ")
+}
+
+/// Builds a deterministic, budget-bounded `SignatureCapsule` for `req` over `graph` and `closure`.
+///
+/// Prioritises owned files ahead of impacted blast-radius files ordered by shortest hop
+/// distance. Fails closed with `.BudgetTooSmall` when even the empty capsule shell exceeds
+/// the effective budget.
+pub fn build_signature_capsule(
+    graph: sightline.model.RepoGraph,
+    closure: ImpactClosure,
+    req: CapsuleRequest,
+) -> SignatureCapsule fails { AnalysisError } {
+    if req.owned_files.len() > MAX_SEED_FILES { fail .TooManySeeds }
+    if req.tree_sha.len() > MAX_TREE_SHA_BYTES { fail .InvalidPath }
+    let budget = clamp_budget(req.budget_bytes)
+    let norm_owned = normalise_unique_paths(req.owned_files)?
+    let base = SignatureCapsule {
+        task_id: req.task_id,
+        tree_sha: req.tree_sha.clone(),
+        owned_files: norm_owned.clone(),
+        signatures_map: "",
+        signatures_truncated: false,
+        blast_radius_summary: "",
+        blast_radius_truncated: false,
+        omitted_files: 0,
+        serialised_bytes: 0,
+        truncated: false,
+    }
+    let shell = finalise_serialised_bytes(base)
+    if shell.serialised_bytes > budget { fail .BudgetTooSmall }
+
+    let path_to_idx = index_file_paths(graph)
+    let owned_set = build_path_set(norm_owned)
+    let candidates = unique_candidate_files(norm_owned, closure)
+    let sig_state = SigPackState { lines: [], sig_truncated: false, omitted_files: 0, budget: budget }
+    let cap = pack_signatures(graph, path_to_idx, candidates, shell, mut sig_state)
+    cap = pack_blast_radius(closure, owned_set, cap, budget)
+    cap = SignatureCapsule {
+        truncated: cap.signatures_truncated || cap.blast_radius_truncated || cap.omitted_files > 0,
+        ..cap
+    }
+    let final_cap = enforce_final_budget(cap, budget)
+    if final_cap.serialised_bytes > budget { fail .BudgetTooSmall }
+    final_cap
+}
+
+priv fn clamp_budget(raw: u64) -> u64 {
+    if raw == 0 { return DEFAULT_CAPSULE_BUDGET_BYTES }
+    if raw > MAX_CAPSULE_BUDGET_BYTES { return MAX_CAPSULE_BUDGET_BYTES }
+    raw
+}
+
+priv fn build_path_set(paths: [str]) -> std.BTreeMap<str, bool> {
+    let m: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..paths.len() { m.insert(paths[i].clone(), true) }
+    m
+}
+
+/// Deduplicates candidate files in `O(N log N)` using `std.BTreeMap<str, bool>`,
+/// keeping owned files first followed by impacted files ordered by `(distance, path)`.
+priv fn unique_candidate_files(owned: [str], closure: ImpactClosure) -> Vec<str> {
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let out: Vec<str> = []
+    for i in 0..owned.len() {
+        let p = owned[i]
+        if !seen.contains(p) {
+            seen.insert(p.clone(), true)
+            out.push(p.clone())
+        }
+    }
+    let ordered = closure.entries.clone()
+    ordered.sort_by { a, b => cmp_entry_order(a, b) }
+    for i in 0..ordered.len() {
+        let p = ordered[i].path
+        if !seen.contains(p) {
+            seen.insert(p.clone(), true)
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn cmp_entry_order(a: ImpactEntry, b: ImpactEntry) -> Ordering {
+    if a.distance != b.distance {
+        return if a.distance < b.distance { .Less } else { .Greater }
+    }
+    std.text.cmp(a.path, b.path)
+}
+
+priv fn finalise_serialised_bytes(cap: SignatureCapsule) -> SignatureCapsule {
+    let out = SignatureCapsule { serialised_bytes: 0, ..cap.clone() }
+    for _ in 0..6 {
+        let actual = measure_capsule_bytes(out)
+        if out.serialised_bytes == actual { return out }
+        out = SignatureCapsule { serialised_bytes: actual, ..out }
+    }
+    out
+}
+
+priv fn fits_budget(cap: SignatureCapsule, budget: u64) -> Option<SignatureCapsule> {
+    let finalised = finalise_serialised_bytes(cap)
+    if finalised.serialised_bytes <= budget { .Some(finalised) } else { .None }
+}
+
+priv fn pack_signatures(
+    graph: sightline.model.RepoGraph,
+    path_to_idx: std.BTreeMap<str, u64>,
+    candidates: [str],
+    initial: SignatureCapsule,
+    mut state: SigPackState,
+) -> SignatureCapsule {
+    let current = initial.clone()
+    for i in 0..candidates.len() {
+        let path = candidates[i]
+        let .Some(idx) = path_to_idx.get_cloned(path) else { continue }
+        let file = graph.files[idx]
+        if state.sig_truncated {
+            state.omitted_files += 1
+            continue
+        }
+        let entries = ordered_file_symbols(file)
+        if entries.is_empty() { continue }
+        let added = try_append_file_symbols(path, entries, current, mut state)
+        match added {
+            .Some(next_cap) => current = next_cap,
+            .None => {
+                state.sig_truncated = true
+                state.omitted_files += 1
+            }
+        }
+    }
+    SignatureCapsule {
+        signatures_truncated: state.sig_truncated,
+        omitted_files: state.omitted_files,
+        ..current
+    }
+}
+
+priv fn try_append_file_symbols(
+    path: str,
+    entries: [str],
+    current: SignatureCapsule,
+    mut state: SigPackState,
+) -> Option<SignatureCapsule> {
+    let header = "[${path}]"
+    let trial_lines = state.lines.clone()
+    trial_lines.push(header)
+    let kept_any = false
+    let best = current.clone()
+    for i in 0..entries.len() {
+        trial_lines.push(entries[i].clone())
+        let candidate = SignatureCapsule {
+            signatures_map: std.text.join(trial_lines, "\n"),
+            ..current.clone()
+        }
+        match fits_budget(candidate, state.budget) {
+            .Some(fit) => {
+                kept_any = true
+                best = fit
+            }
+            .None => {
+                let _ = trial_lines.pop() catch { _ => "" }
+                state.sig_truncated = true
+                break
+            }
+        }
+    }
+    if !kept_any { return .None }
+    state.lines = trial_lines
+    .Some(best)
+}
+
+priv fn ordered_file_symbols(file: sightline.model.FileIndex) -> Vec<str> {
+    let syms = file.symbols.clone()
+    syms.sort_by { a, b => cmp_symbol_priority(a, b) }
+    let out: Vec<str> = []
+    for i in 0..syms.len() {
+        if syms[i].kind == .Test { continue }
+        out.push(format_symbol_entry(syms[i]))
+    }
+    out
+}
+
+priv fn cmp_symbol_priority(a: sightline.model.SymbolNode, b: sightline.model.SymbolNode) -> Ordering {
+    let ra = sightline.model.Visibility.rank(a.visibility)
+    let rb = sightline.model.Visibility.rank(b.visibility)
+    if ra != rb { return if ra > rb { .Less } else { .Greater } }
+    if a.start_line != b.start_line {
+        return if a.start_line < b.start_line { .Less } else { .Greater }
+    }
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn pack_blast_radius(
+    closure: ImpactClosure,
+    owned_set: std.BTreeMap<str, bool>,
+    current: SignatureCapsule,
+    budget: u64,
+) -> SignatureCapsule {
+    let items: Vec<str> = []
+    let blast_truncated = false
+    let best = current.clone()
+    for i in 0..closure.entries.len() {
+        let e = closure.entries[i]
+        if owned_set.contains(e.path) { continue }
+        items.push("${e.path}(d${e.distance})")
+        let candidate = SignatureCapsule {
+            blast_radius_summary: std.text.join(items, ","),
+            ..current.clone()
+        }
+        match fits_budget(candidate, budget) {
+            .Some(fit) => best = fit,
+            .None => {
+                let _ = items.pop() catch { _ => "" }
+                blast_truncated = true
+                break
+            }
+        }
+    }
+    if !blast_truncated { return best }
+    let marked = SignatureCapsule { blast_radius_truncated: true, ..best.clone() }
+    match fits_budget(marked, budget) {
+        .Some(fit) => fit,
+        .None => {
+            while !items.is_empty() {
+                let _ = items.pop() catch { _ => "" }
+                let shrunk = SignatureCapsule {
+                    blast_radius_summary: std.text.join(items, ","),
+                    blast_radius_truncated: true,
+                    ..current.clone()
+                }
+                match fits_budget(shrunk, budget) {
+                    .Some(fit) => return fit,
+                    .None => {}
+                }
+            }
+            let empty_marked = SignatureCapsule {
+                blast_radius_summary: "",
+                blast_radius_truncated: true,
+                ..current.clone()
+            }
+            match fits_budget(empty_marked, budget) {
+                .Some(fit) => fit,
+                .None => finalise_serialised_bytes(empty_marked),
+            }
+        }
+    }
+}
+
+priv fn enforce_final_budget(cap: SignatureCapsule, budget: u64) -> SignatureCapsule {
+    let out = finalise_serialised_bytes(cap)
+    if out.serialised_bytes <= budget { return out }
+    let trimmed = out
+    while !trimmed.blast_radius_summary.is_empty() && trimmed.serialised_bytes > budget {
+        let next_br = drop_last_sep(trimmed.blast_radius_summary, ",")
+        trimmed = finalise_serialised_bytes(SignatureCapsule {
+            blast_radius_summary: next_br,
+            blast_radius_truncated: true,
+            truncated: true,
+            ..trimmed
+        })
+    }
+    while !trimmed.signatures_map.is_empty() && trimmed.serialised_bytes > budget {
+        let next_sig = drop_last_sep(trimmed.signatures_map, "\n")
+        trimmed = finalise_serialised_bytes(SignatureCapsule {
+            signatures_map: next_sig,
+            signatures_truncated: true,
+            truncated: true,
+            ..trimmed
+        })
+    }
+    trimmed
+}
+
+priv fn drop_last_sep(s: str, sep: str) -> str {
+    let pos = std.text.rfind(s, sep) catch { NotFound => return "" }
+    s[0..pos].clone()
+}
+
+priv fn collapse_ws(raw: str) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && is_ascii_ws(raw.byte(i)) { i += 1 }
+        if i >= raw.len() { break }
+        let start = i
+        while i < raw.len() && !is_ascii_ws(raw.byte(i)) { i += 1 }
+        parts.push(raw[start..i].clone())
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8
+}

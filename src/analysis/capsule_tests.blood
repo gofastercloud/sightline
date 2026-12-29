@@ -1,0 +1,305 @@
+/// Deterministic unit tests for `sightline.analysis` Signature Capsule generation.
+namespace sightline.analysis
+
+fn cap_sym(
+    lang: sightline.model.Language,
+    path: str,
+    name: str,
+    kind: sightline.model.SymbolKind,
+    vis: sightline.model.Visibility,
+    line: u64,
+    sig: str,
+    fields: Vec<str>,
+    needs: Vec<str>,
+    fails: Vec<str>,
+) -> sightline.model.SymbolNode fails { sightline.model.GraphError } {
+    let id = sightline.model.SymbolId.for_symbol(lang, path, name, line)?
+    sightline.model.SymbolNode {
+        id: id,
+        name: name.clone(),
+        qualified_name: name.clone(),
+        kind: kind,
+        visibility: vis,
+        language: lang,
+        path: path.clone(),
+        start_line: line,
+        end_line: line + 1,
+        signature: sig.clone(),
+        effects: sightline.model.EffectSet.new(needs, fails)?,
+        fields: fields.clone(),
+        doc: "",
+        body_hash: "c1",
+    }
+}
+
+fn cap_file(
+    path: str,
+    lang: sightline.model.Language,
+    symbols: Vec<sightline.model.SymbolNode>,
+    imports: Vec<sightline.model.ImportEdge>,
+) -> sightline.model.FileIndex {
+    sightline.model.FileIndex {
+        path: path.clone(),
+        language: lang,
+        content_hash: "cafebabe",
+        byte_len: 120,
+        line_count: 12,
+        symbols: symbols.clone(),
+        imports: imports.clone(),
+        calls: [],
+    }
+}
+
+test "capsule includes exact signatures struct fields and effect sets under 2 KiB" {
+    let s_mod = cap_sym(.Blood, "src/core.blood", "app.core", .Module, .Public, 1, "namespace app.core", [], [], [])?
+    let s_struct = cap_sym(
+        .Blood, "src/core.blood", "Config", .Struct, .Public, 3,
+        "pub struct Config",
+        ["pub retries: u64", "pub timeout_ms: u64"],
+        [], [],
+    )?
+    let s_fn = cap_sym(
+        .Blood, "src/core.blood", "load", .Function, .Public, 8,
+        "pub fn load(\n\tpath: str\n) -> Config",
+        [],
+        ["std.sys.Fs", "std.sys.Clock"],
+        ["ConfigError"],
+    )?
+    let s_test = cap_sym(.Blood, "src/core.blood", "test_load", .Test, .Private, 15, "test \"load\"", [], [], [])?
+    let s_caller = cap_sym(
+        .Blood, "src/cli.blood", "run", .Function, .Public, 2,
+        "pub fn run() -> u64",
+        [], ["std.sys.Stdio"], [],
+    )?
+    let f_core = cap_file("src/core.blood", .Blood, [s_mod, s_struct, s_fn, s_test], [])
+    let f_cli = cap_file(
+        "src/cli.blood", .Blood, [s_caller],
+        [sightline.model.ImportEdge.new("src/cli.blood", "app.core", "", 1, false)?],
+    )
+    let graph = sightline.model.RepoGraph.new([f_core, f_cli])?
+    let closure = compute_impact_closure(graph, ["src/core.blood"], ClosureOptions.default())?
+    let req = CapsuleRequest {
+        task_id: 6,
+        tree_sha: "58cc0730f4032d71d7e7e44da980c3c33b0f5c79",
+        owned_files: ["./src//core.blood"],
+        budget_bytes: 0,
+    }
+    let cap = build_signature_capsule(graph, closure, req)?
+    let encoded = serialise_capsule(cap)
+    assert(encoded.len() > 64)
+    assert(cap.serialised_bytes == encoded.len())
+    assert(cap.serialised_bytes == std.json.encode(cap).len())
+    assert(cap.serialised_bytes <= DEFAULT_CAPSULE_BUDGET_BYTES)
+    assert(cap.serialised_bytes < 2048)
+    assert(!cap.truncated)
+    assert(cap.omitted_files == 0)
+    assert(cap.owned_files.len() == 1)
+    assert(cap.owned_files[0] == "src/core.blood")
+    assert(cap.signatures_map.contains("pub struct Config {pub retries: u64; pub timeout_ms: u64}"))
+    assert(cap.signatures_map.contains("pub fn load( path: str ) -> Config needs{std.sys.Clock,std.sys.Fs} fails{ConfigError}"))
+    assert(cap.signatures_map.contains("pub fn run() -> u64 needs{std.sys.Stdio}"))
+    assert(!cap.signatures_map.contains("test \"load\""))
+    assert(cap.blast_radius_summary.contains("src/cli.blood(d1)"))
+    let decoded: SignatureCapsule = std.json.decode(encoded)?
+    assert(decoded == cap)
+}
+
+test "capsule measured serialised_bytes matches encoded length for capsules over 64 bytes" {
+    let syms: Vec<sightline.model.SymbolNode> = []
+    for i in 0..8 {
+        syms.push(cap_sym(
+            .Rust, "src/big.rs", "handler_${i}", .Function, .Public, i + 1,
+            "pub fn handler_${i}(input: &str, mode: Mode) -> Result<Output, AppError>",
+            [], ["Clock", "Fs"], ["AppError"],
+        )?)
+    }
+    let f = cap_file("src/big.rs", .Rust, syms, [])
+    let graph = sightline.model.RepoGraph.new([f])?
+    let closure = compute_impact_closure(graph, ["src/big.rs"], ClosureOptions.default())?
+    let req = CapsuleRequest {
+        task_id: 42,
+        tree_sha: "abcdef0123456789abcdef0123456789abcdef01",
+        owned_files: ["src/big.rs"],
+        budget_bytes: DEFAULT_CAPSULE_BUDGET_BYTES,
+    }
+    let cap = build_signature_capsule(graph, closure, req)?
+    let encoded = std.json.encode(cap)
+    assert(encoded.len() > 64)
+    assert(encoded.len() > 500)
+    assert(cap.serialised_bytes == encoded.len())
+    assert(cap.serialised_bytes == measure_capsule_bytes(cap))
+    assert(cap.serialised_bytes <= DEFAULT_CAPSULE_BUDGET_BYTES)
+}
+
+test "capsule truncates deterministically within tight budget and prioritises owned files" {
+    let files: Vec<sightline.model.FileIndex> = []
+    for i in 0..40 {
+        let path = "src/m${i}.blood"
+        let s = cap_sym(
+            .Blood, path, "compute_${i}", .Function, .Public, 1,
+            "pub fn compute_${i}(alpha: u64, beta: u64, gamma: u64, delta: u64) -> Result<u64, ComputeError>",
+            [], ["Clock"], ["ComputeError"],
+        )?
+        files.push(cap_file(path, .Blood, [s], []))
+    }
+    let graph = sightline.model.RepoGraph.new(files)?
+    let entries: Vec<ImpactEntry> = []
+    let impacted: Vec<str> = []
+    for i in 0..40 {
+        let p = "src/m${i}.blood"
+        impacted.push(p.clone())
+        entries.push(ImpactEntry { path: p, distance: if i == 39 { 0 } else { i + 1 }, kind: .ReverseImport })
+    }
+    let closure = ImpactClosure {
+        seed_files: ["src/m39.blood"],
+        impacted_files: impacted,
+        entries: entries,
+        impacted_symbols: [],
+        truncated: false,
+    }
+    let req = CapsuleRequest {
+        task_id: 99,
+        tree_sha: "deadbeef",
+        owned_files: ["src/m39.blood", "src/m39.blood"],
+        budget_bytes: 600,
+    }
+    let c1 = build_signature_capsule(graph, closure, req)?
+    let c2 = build_signature_capsule(graph, closure, req)?
+    assert(c1 == c2)
+    assert(c1.serialised_bytes == serialise_capsule(c1).len())
+    assert(c1.serialised_bytes <= 600)
+    assert(c1.truncated)
+    assert(c1.signatures_truncated)
+    assert(c1.omitted_files > 0)
+    assert(c1.owned_files.len() == 1)
+    assert(c1.signatures_map.contains("[src/m39.blood]"))
+    assert(c1.signatures_map.contains("compute_39"))
+}
+
+test "capsule deduplicates large candidate list via BTreeMap and rejects tiny budget" {
+    let files: Vec<sightline.model.FileIndex> = []
+    let entries: Vec<ImpactEntry> = []
+    let impacted: Vec<str> = []
+    for i in 0..300 {
+        let p = "src/pkg/f${i}.blood"
+        let s = cap_sym(.Blood, p, "f${i}", .Function, .Public, 1, "pub fn f${i}()", [], [], [])?
+        files.push(cap_file(p, .Blood, [s], []))
+        impacted.push(p.clone())
+        entries.push(ImpactEntry { path: p.clone(), distance: 1, kind: .ReverseImport })
+        entries.push(ImpactEntry { path: p, distance: 1, kind: .ReverseCall })
+    }
+    let graph = sightline.model.RepoGraph.new(files)?
+    let closure = ImpactClosure {
+        seed_files: ["src/pkg/f0.blood"],
+        impacted_files: impacted,
+        entries: entries,
+        impacted_symbols: [],
+        truncated: false,
+    }
+    let req = CapsuleRequest {
+        task_id: 7,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/pkg/f0.blood"],
+        budget_bytes: DEFAULT_CAPSULE_BUDGET_BYTES,
+    }
+    let cap = build_signature_capsule(graph, closure, req)?
+    assert(cap.serialised_bytes == serialise_capsule(cap).len())
+    assert(cap.serialised_bytes <= DEFAULT_CAPSULE_BUDGET_BYTES)
+    assert(cap.truncated)
+    assert(cap.omitted_files > 0)
+
+    let tiny = try {
+        let _ = build_signature_capsule(graph, closure, CapsuleRequest {
+            task_id: 7,
+            tree_sha: "0123456789abcdef",
+            owned_files: ["src/pkg/f0.blood"],
+            budget_bytes: 32,
+        })?
+        true
+    }
+    match tiny { .Ok(_) => assert(false), .Err(e) => assert(e == .BudgetTooSmall) }
+}
+
+test "capsule marks blast_radius_truncated when first blast entry cannot fit budget" {
+    let s_core = cap_sym(.Blood, "src/core.blood", "core_fn", .Function, .Public, 1, "pub fn core_fn() -> u64", [], [], [])?
+    let f_core = cap_file("src/core.blood", .Blood, [s_core], [])
+    let f_b1 = cap_file("src/consumer_alpha.blood", .Blood, [], [])
+    let graph = sightline.model.RepoGraph.new([f_core, f_b1.clone()])?
+    let owned_only_closure = ImpactClosure {
+        seed_files: ["src/core.blood"],
+        impacted_files: ["src/core.blood"],
+        entries: [ImpactEntry { path: "src/core.blood", distance: 0, kind: .Seed }],
+        impacted_symbols: [],
+        truncated: false,
+    }
+    let with_blast_closure = ImpactClosure {
+        seed_files: ["src/core.blood"],
+        impacted_files: ["src/core.blood", "src/consumer_alpha.blood"],
+        entries: [
+            ImpactEntry { path: "src/core.blood", distance: 0, kind: .Seed },
+            ImpactEntry { path: "src/consumer_alpha.blood", distance: 1, kind: .ReverseImport },
+        ],
+        impacted_symbols: [],
+        truncated: false,
+    }
+    let owned_only = build_signature_capsule(graph, owned_only_closure, CapsuleRequest {
+        task_id: 11,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/core.blood"],
+        budget_bytes: DEFAULT_CAPSULE_BUDGET_BYTES,
+    })?
+    let full = build_signature_capsule(graph, with_blast_closure, CapsuleRequest {
+        task_id: 11,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/core.blood"],
+        budget_bytes: DEFAULT_CAPSULE_BUDGET_BYTES,
+    })?
+    assert(full.blast_radius_summary == "src/consumer_alpha.blood(d1)")
+    assert(!full.blast_radius_truncated)
+    assert(!full.truncated)
+
+    let exact_cap = build_signature_capsule(graph, with_blast_closure, CapsuleRequest {
+        task_id: 11,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/core.blood"],
+        budget_bytes: owned_only.serialised_bytes,
+    })?
+    assert(exact_cap.serialised_bytes == serialise_capsule(exact_cap).len())
+    assert(exact_cap.serialised_bytes <= owned_only.serialised_bytes)
+    assert(exact_cap.blast_radius_summary == "")
+    assert(exact_cap.blast_radius_truncated)
+    assert(exact_cap.truncated)
+    assert(!exact_cap.signatures_truncated)
+    assert(exact_cap.omitted_files == 0)
+
+    let off_by_one = build_signature_capsule(graph, with_blast_closure, CapsuleRequest {
+        task_id: 11,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/core.blood"],
+        budget_bytes: full.serialised_bytes - 1,
+    })?
+    assert(off_by_one.serialised_bytes == serialise_capsule(off_by_one).len())
+    assert(off_by_one.serialised_bytes <= full.serialised_bytes - 1)
+    assert(off_by_one.blast_radius_summary == "")
+    assert(off_by_one.blast_radius_truncated)
+    assert(off_by_one.truncated)
+
+    let empty_graph = sightline.model.RepoGraph.new([cap_file("src/core.blood", .Blood, [], []), f_b1])?
+    let empty_shell = build_signature_capsule(empty_graph, owned_only_closure, CapsuleRequest {
+        task_id: 11,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/core.blood"],
+        budget_bytes: DEFAULT_CAPSULE_BUDGET_BYTES,
+    })?
+    let shell_cap = build_signature_capsule(empty_graph, with_blast_closure, CapsuleRequest {
+        task_id: 11,
+        tree_sha: "0123456789abcdef",
+        owned_files: ["src/core.blood"],
+        budget_bytes: empty_shell.serialised_bytes,
+    })?
+    assert(shell_cap.serialised_bytes == serialise_capsule(shell_cap).len())
+    assert(shell_cap.serialised_bytes <= empty_shell.serialised_bytes)
+    assert(shell_cap.blast_radius_summary == "")
+    assert(shell_cap.blast_radius_truncated)
+    assert(shell_cap.truncated)
+}

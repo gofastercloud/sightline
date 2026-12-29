@@ -1,0 +1,224 @@
+/// Deterministic unit tests for `sightline.analysis` closure and test selection.
+namespace sightline.analysis
+
+fn mk_sym(
+    lang: sightline.model.Language,
+    path: str,
+    name: str,
+    kind: sightline.model.SymbolKind,
+    vis: sightline.model.Visibility,
+    line: u64,
+    sig: str,
+    fields: Vec<str>,
+    needs: Vec<str>,
+    fails: Vec<str>,
+) -> sightline.model.SymbolNode fails { sightline.model.GraphError } {
+    let id = sightline.model.SymbolId.for_symbol(lang, path, name, line)?
+    sightline.model.SymbolNode {
+        id: id,
+        name: name.clone(),
+        qualified_name: name.clone(),
+        kind: kind,
+        visibility: vis,
+        language: lang,
+        path: path.clone(),
+        start_line: line,
+        end_line: line + 1,
+        signature: sig.clone(),
+        effects: sightline.model.EffectSet.new(needs, fails)?,
+        fields: fields.clone(),
+        doc: "",
+        body_hash: "h1",
+    }
+}
+
+fn mk_file(
+    path: str,
+    lang: sightline.model.Language,
+    symbols: Vec<sightline.model.SymbolNode>,
+    imports: Vec<sightline.model.ImportEdge>,
+    calls: Vec<sightline.model.CallEdge>,
+) -> sightline.model.FileIndex {
+    sightline.model.FileIndex {
+        path: path.clone(),
+        language: lang,
+        content_hash: "deadbeef",
+        byte_len: 100,
+        line_count: 10,
+        symbols: symbols.clone(),
+        imports: imports.clone(),
+        calls: calls.clone(),
+    }
+}
+
+fn has_path(items: [str], target: str) -> bool {
+    for i in 0..items.len() { if items[i] == target { return true } }
+    false
+}
+
+fn find_entry_dist(closure: ImpactClosure, target: str) -> Option<u64> {
+    for i in 0..closure.entries.len() {
+        if closure.entries[i].path == target { return .Some(closure.entries[i].distance) }
+    }
+    .None
+}
+
+test "closure tracks transitive reverse imports and calls across polyglot graph" {
+    let s_base_mod = mk_sym(.Blood, "src/base.blood", "app.base", .Module, .Public, 1, "namespace app.base", [], [], [])?
+    let s_base_fn = mk_sym(.Blood, "src/base.blood", "core_fn", .Function, .Public, 3, "pub fn core_fn() -> u64", [], ["Clock"], ["IoErr"])?
+    let s_mid_mod = mk_sym(.Blood, "src/mid.blood", "app.mid", .Module, .Public, 1, "namespace app.mid", [], [], [])?
+    let s_mid_fn = mk_sym(.Blood, "src/mid.blood", "mid_fn", .Function, .Public, 3, "pub fn mid_fn() -> u64", [], [], [])?
+    let s_top_fn = mk_sym(.Blood, "src/top.blood", "top_fn", .Function, .Public, 2, "pub fn top_fn()", [], [], [])?
+    let s_test_fn = mk_sym(.Blood, "src/top_tests.blood", "test_top", .Test, .Private, 1, "test \"top\"", [], [], [])?
+    let s_unrel = mk_sym(.Python, "scripts/other.py", "helper", .Function, .Public, 1, "def helper():", [], [], [])?
+
+    let f_base = mk_file("src/base.blood", .Blood, [s_base_mod, s_base_fn.clone()], [], [])
+    let f_mid = mk_file(
+        "src/mid.blood", .Blood, [s_mid_mod, s_mid_fn.clone()],
+        [sightline.model.ImportEdge.new("src/mid.blood", "app.base", "", 2, false)?],
+        [],
+    )
+    let f_top = mk_file(
+        "src/top.blood", .Blood, [s_top_fn.clone()],
+        [],
+        [sightline.model.CallEdge.new(s_top_fn.id.clone(), "mid_fn", .Some(s_mid_fn.id.clone()), 3, false)?],
+    )
+    let f_test = mk_file(
+        "src/top_tests.blood", .Blood, [s_test_fn.clone()],
+        [],
+        [sightline.model.CallEdge.new(s_test_fn.id.clone(), "top_fn", .None, 2, false)?],
+    )
+    let f_unrel = mk_file("scripts/other.py", .Python, [s_unrel], [], [])
+    let graph = sightline.model.RepoGraph.new([f_base, f_mid, f_top, f_test, f_unrel])?
+
+    let closure = compute_impact_closure(graph, ["./src//base.blood"], ClosureOptions.default())?
+    assert(!closure.truncated)
+    assert(closure.seed_files.len() == 1)
+    assert(closure.seed_files[0] == "src/base.blood")
+    assert(find_entry_dist(closure, "src/base.blood") == .Some(0))
+    assert(find_entry_dist(closure, "src/mid.blood") == .Some(1))
+    assert(find_entry_dist(closure, "src/top.blood") == .Some(2))
+    assert(find_entry_dist(closure, "src/top_tests.blood") == .Some(3))
+    assert(find_entry_dist(closure, "scripts/other.py").is_none())
+    assert(has_path(closure.impacted_symbols, s_base_fn.id.value))
+    assert(has_path(closure.impacted_symbols, s_mid_fn.id.value))
+
+    let sel = select_affected_tests(graph, closure)
+    assert(sel.test_files.len() == 1)
+    assert(sel.test_files[0] == "src/top_tests.blood")
+    assert(sel.tests.len() == 1)
+    assert(sel.tests[0].name == "test_top")
+    assert(sel.tests[0].distance == 3)
+}
+
+test "closure handles relative imports cycles and unmatched call toggle" {
+    let sa = mk_sym(.TypeScript, "web/a.ts", "fnA", .Function, .Public, 1, "export function fnA()", [], [], [])?
+    let sb = mk_sym(.TypeScript, "web/sub/b.ts", "fnB", .Function, .Public, 1, "export function fnB()", [], [], [])?
+    let sc = mk_sym(.TypeScript, "web/c.ts", "fnC", .Function, .Private, 1, "function fnC()", [], [], [])?
+    let fa = mk_file(
+        "web/a.ts", .TypeScript, [sa.clone()],
+        [sightline.model.ImportEdge.new("web/a.ts", "./sub/b", "", 1, true)?],
+        [],
+    )
+    let fb = mk_file(
+        "web/sub/b.ts", .TypeScript, [sb.clone()],
+        [sightline.model.ImportEdge.new("web/sub/b.ts", "../a", "", 1, true)?],
+        [],
+    )
+    let fc = mk_file(
+        "web/c.ts", .TypeScript, [sc.clone()],
+        [],
+        [sightline.model.CallEdge.new(sc.id.clone(), "fnA", .None, 2, false)?],
+    )
+    let graph = sightline.model.RepoGraph.new([fa, fb, fc])?
+
+    let with_unmatched = compute_impact_closure(graph, ["web/a.ts"], ClosureOptions.default())?
+    assert(with_unmatched.impacted_files.len() == 3)
+    assert(find_entry_dist(with_unmatched, "web/a.ts") == .Some(0))
+    assert(find_entry_dist(with_unmatched, "web/sub/b.ts") == .Some(1))
+    assert(find_entry_dist(with_unmatched, "web/c.ts") == .Some(1))
+
+    let strict_opts = ClosureOptions {
+        max_depth: MAX_CLOSURE_DEPTH,
+        max_files: MAX_CLOSURE_FILES,
+        include_unmatched_calls: false,
+    }
+    let exact_only = compute_impact_closure(graph, ["web/a.ts"], strict_opts)?
+    assert(exact_only.impacted_files.len() == 2)
+    assert(find_entry_dist(exact_only, "web/c.ts").is_none())
+}
+
+test "closure respects max_depth and max_files bounds and rejects unsafe seeds" {
+    let s1 = mk_sym(.Go, "pkg/f1.go", "F1", .Function, .Public, 1, "func F1()", [], [], [])?
+    let s2 = mk_sym(.Go, "pkg/f2.go", "F2", .Function, .Public, 1, "func F2()", [], [], [])?
+    let s3 = mk_sym(.Go, "pkg/f3.go", "F3", .Function, .Public, 1, "func F3()", [], [], [])?
+    let f1 = mk_file("pkg/f1.go", .Go, [s1.clone()], [], [])
+    let f2 = mk_file("pkg/f2.go", .Go, [s2.clone()], [], [sightline.model.CallEdge.new(s2.id.clone(), "F1", .Some(s1.id.clone()), 2, false)?])
+    let f3 = mk_file("pkg/f3.go", .Go, [s3.clone()], [], [sightline.model.CallEdge.new(s3.id.clone(), "F2", .Some(s2.id.clone()), 2, false)?])
+    let graph = sightline.model.RepoGraph.new([f1, f2, f3])?
+
+    let depth1 = compute_impact_closure(graph, ["pkg/f1.go"], ClosureOptions { max_depth: 1, max_files: 100, include_unmatched_calls: true })?
+    assert(depth1.truncated)
+    assert(depth1.impacted_files.len() == 2)
+    assert(find_entry_dist(depth1, "pkg/f3.go").is_none())
+
+    let cap2 = compute_impact_closure(graph, ["pkg/f1.go"], ClosureOptions { max_depth: 10, max_files: 2, include_unmatched_calls: true })?
+    assert(cap2.truncated)
+    assert(cap2.impacted_files.len() == 2)
+
+    let empty = compute_impact_closure(graph, [], ClosureOptions.default())?
+    assert(empty.impacted_files.is_empty())
+    assert(!empty.truncated)
+
+    let bad_path = try { let _ = compute_impact_closure(graph, ["../escape.go"], ClosureOptions.default())?; true }
+    match bad_path { .Ok(_) => assert(false), .Err(e) => assert(e == .InvalidPath) }
+
+    let many_seeds: Vec<str> = []
+    for i in 0..(MAX_SEED_FILES + 1) { many_seeds.push("pkg/s${i}.go") }
+    let too_many = try { let _ = compute_impact_closure(graph, many_seeds, ClosureOptions.default())?; true }
+    match too_many { .Ok(_) => assert(false), .Err(e) => assert(e == .TooManySeeds) }
+}
+
+test "closure handles missing seed paths and test file conventions" {
+    let empty_graph = sightline.model.RepoGraph.empty()
+    let missing = compute_impact_closure(empty_graph, ["src/nonexistent.blood"], ClosureOptions.default())?
+    assert(missing.seed_files.len() == 1)
+    assert(missing.impacted_files.is_empty())
+    assert(!missing.truncated)
+
+    assert(is_test_file_path("src/analysis/closure_tests.blood"))
+    assert(is_test_file_path("pkg/auth/login_test.go"))
+    assert(is_test_file_path("src/parser_test.rs"))
+    assert(is_test_file_path("web/app.spec.ts"))
+    assert(is_test_file_path("web/app.test.tsx"))
+    assert(is_test_file_path("tests/test_api.py"))
+    assert(is_test_file_path("tests/api_test.py"))
+    assert(!is_test_file_path("src/analysis/closure.blood"))
+}
+
+test "closure deduplicates high-fan-in hub module and repeated edges without quadratic scans" {
+    let hub_mod = mk_sym(.Blood, "src/hub.blood", "app.hub", .Module, .Public, 1, "namespace app.hub", [], [], [])?
+    let hub_fn = mk_sym(.Blood, "src/hub.blood", "shared", .Function, .Public, 2, "pub fn shared()", [], [], [])?
+    let files: Vec<sightline.model.FileIndex> = [mk_file("src/hub.blood", .Blood, [hub_mod, hub_fn.clone()], [], [])]
+    for i in 0..250 {
+        let p = "src/leaf_${i}.blood"
+        let s1 = mk_sym(.Blood, p, "work", .Function, .Public, 1, "pub fn work()", [], [], [])?
+        let s2 = mk_sym(.Blood, p, "work", .Function, .Private, 2, "fn work()", [], [], [])?
+        let imp1 = sightline.model.ImportEdge.new(p, "app.hub", "", 1, false)?
+        let imp2 = sightline.model.ImportEdge.new(p, "app.hub", "", 2, false)?
+        let call1 = sightline.model.CallEdge.new(s1.id.clone(), "shared", .Some(hub_fn.id.clone()), 3, false)?
+        let call2 = sightline.model.CallEdge.new(s2.id.clone(), "shared", .Some(hub_fn.id.clone()), 4, false)?
+        files.push(mk_file(p, .Blood, [s1, s2], [imp1, imp2], [call1, call2]))
+    }
+    let graph = sightline.model.RepoGraph.new(files)?
+    let closure = compute_impact_closure(graph, ["src/hub.blood"], ClosureOptions.default())?
+    assert(!closure.truncated)
+    assert(closure.impacted_files.len() == 251)
+    assert(closure.entries.len() == 251)
+    assert(find_entry_dist(closure, "src/hub.blood") == .Some(0))
+    assert(find_entry_dist(closure, "src/leaf_0.blood") == .Some(1))
+    assert(find_entry_dist(closure, "src/leaf_249.blood") == .Some(1))
+    let caller_closure = compute_impact_closure(graph, ["src/leaf_0.blood"], ClosureOptions.default())?
+    assert(caller_closure.impacted_files.len() == 1)
+    assert(find_entry_dist(caller_closure, "src/leaf_0.blood") == .Some(0))
+}

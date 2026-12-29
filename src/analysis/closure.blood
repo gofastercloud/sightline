@@ -1,0 +1,418 @@
+/// Exact transitive change-scope closure and affected-test selector for `RepoGraph`.
+///
+/// Builds `O((F + E) log F)` reverse import and call indices using `std.BTreeMap`
+/// keyed by normalised file paths and integer file indices, avoiding quadratic scans
+/// at `MAX_CLOSURE_FILES` (50,000) scale.
+namespace sightline.analysis
+
+/// Hard upper bound on impacted files returned by a single closure computation.
+pub const MAX_CLOSURE_FILES: u64 = sightline.model.MAX_FILES_PER_REPO
+/// Default maximum reverse-dependency traversal depth.
+pub const MAX_CLOSURE_DEPTH: u64 = 128
+/// Maximum number of seed paths accepted by a single closure query.
+pub const MAX_SEED_FILES: u64 = 4096
+/// Maximum number of impacted symbol identifiers collected into a closure result.
+pub const MAX_IMPACTED_SYMBOLS: u64 = 50000
+
+/// Fail-closed error taxonomy shared across `sightline.analysis`.
+@derive(Copy, Eq, Show)
+pub enum AnalysisError { InvalidPath, TooManySeeds, TooManyFiles, BudgetTooSmall }
+
+/// Reason a file entered the transitive impact closure.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ImpactKind { Seed, ReverseImport, ReverseCall }
+
+/// Configurable bounds controlling transitive closure traversal.
+@derive(Copy, Eq, Show)
+pub struct ClosureOptions {
+    pub max_depth: u64
+    pub max_files: u64
+    pub include_unmatched_calls: bool
+}
+
+/// Returns the default closure traversal options aligned with repository bounds.
+pub fn ClosureOptions.default() -> ClosureOptions {
+    ClosureOptions { max_depth: MAX_CLOSURE_DEPTH, max_files: MAX_CLOSURE_FILES, include_unmatched_calls: true }
+}
+
+/// Single file entry inside an impact closure with shortest hop distance from seeds.
+@derive(Eq, Show, std.Json)
+pub struct ImpactEntry { pub path: str, pub distance: u64, pub kind: ImpactKind }
+
+/// Deterministic transitive impact closure computed from one or more seed files.
+@derive(Eq, Show, std.Json)
+pub struct ImpactClosure {
+    pub seed_files: Vec<str>
+    pub impacted_files: Vec<str>
+    pub entries: Vec<ImpactEntry>
+    pub impacted_symbols: Vec<str>
+    pub truncated: bool
+}
+
+/// Single affected test symbol selected from an impact closure.
+@derive(Eq, Show, std.Json)
+pub struct AffectedTest { pub path: str, pub symbol_id: str, pub name: str, pub distance: u64 }
+
+/// Deterministic set of affected test files and test symbols for an impact closure.
+@derive(Eq, Show, std.Json)
+pub struct TestSelection { pub test_files: Vec<str>, pub tests: Vec<AffectedTest> }
+
+priv struct RevAdj { imp_to: std.BTreeMap<u64, Vec<u64>>, call_to: std.BTreeMap<u64, Vec<u64>> }
+priv struct LookupMaps {
+    path_to_idx: std.BTreeMap<str, u64>, sym_to_idx: std.BTreeMap<str, u64>,
+    name_to_idxs: std.BTreeMap<str, Vec<u64>>, mod_to_idxs: std.BTreeMap<str, Vec<u64>>,
+}
+priv struct BfsState {
+    visited: std.BTreeMap<u64, u64>, kinds: std.BTreeMap<u64, ImpactKind>,
+    queue: Vec<u64>, head: u64, truncated: bool,
+}
+
+/// Validates and normalises a repository-relative path for analysis queries.
+pub fn normalise_analysis_path(raw: str) -> str fails { AnalysisError } {
+    if raw.is_empty() || raw.len() > sightline.model.MAX_PATH_BYTES { fail .InvalidPath }
+    if raw.starts_with("/") || raw.contains("\\") { fail .InvalidPath }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { fail .InvalidPath }
+    }
+    let parts = raw.split("/")
+    let kept: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { fail .InvalidPath }
+        kept.push(seg.clone())
+    }
+    if kept.is_empty() { fail .InvalidPath }
+    std.text.join(kept, "/")
+}
+
+/// Returns true when a file path follows standard polyglot test-file naming conventions.
+pub fn is_test_file_path(path: str) -> bool {
+    let base = path_basename(path)
+    base.ends_with("_tests.blood") || base.ends_with("_test.blood")
+        || base.ends_with("_test.go") || base.ends_with("_test.rs")
+        || base.ends_with(".test.ts") || base.ends_with(".spec.ts")
+        || base.ends_with(".test.tsx") || base.ends_with(".spec.tsx")
+        || base.ends_with(".test.js") || base.ends_with(".spec.js")
+        || (base.starts_with("test_") && base.ends_with(".py")) || base.ends_with("_test.py")
+}
+
+/// Computes the exact transitive reverse-dependency closure from `seeds` over `graph`.
+///
+/// Traverses both reverse import edges and reverse call edges using BFS so every entry
+/// records its exact shortest hop distance from the nearest seed file.
+pub fn compute_impact_closure(
+    graph: sightline.model.RepoGraph, seeds: [str], opts: ClosureOptions,
+) -> ImpactClosure fails { AnalysisError } {
+    if seeds.len() > MAX_SEED_FILES { fail .TooManySeeds }
+    if graph.files.len() > MAX_CLOSURE_FILES { fail .TooManyFiles }
+    let norm_seeds = normalise_unique_paths(seeds)?
+    if norm_seeds.is_empty() {
+        return ImpactClosure {
+            seed_files: [], impacted_files: [], entries: [], impacted_symbols: [], truncated: false,
+        }
+    }
+    let eff = clamp_options(opts)
+    let maps = build_lookup_maps(graph)
+    let adj = build_reverse_adj(graph, maps, eff.include_unmatched_calls)
+    let state = BfsState {
+        visited: std.BTreeMap.new(), kinds: std.BTreeMap.new(), queue: [], head: 0, truncated: false,
+    }
+    seed_bfs(norm_seeds, maps, eff.max_files, mut state)
+    run_bfs(adj, eff.max_depth, eff.max_files, mut state)
+    materialise_closure(graph, norm_seeds, maps, state)
+}
+
+/// Selects all affected test files and test symbols contained within `closure`.
+pub fn select_affected_tests(graph: sightline.model.RepoGraph, closure: ImpactClosure) -> TestSelection {
+    let path_to_idx = index_file_paths(graph)
+    let seen_test_files: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let tests: Vec<AffectedTest> = []
+    for i in 0..closure.entries.len() {
+        let entry = closure.entries[i]
+        let has_test_sym = false
+        match path_to_idx.get_cloned(entry.path) {
+            .Some(idx) => {
+                let syms = graph.files[idx].symbols
+                for j in 0..syms.len() {
+                    let sym = syms[j]
+                    if sym.kind == .Test {
+                        has_test_sym = true
+                        tests.push(AffectedTest {
+                            path: entry.path.clone(), symbol_id: sym.id.value.clone(),
+                            name: sym.name.clone(), distance: entry.distance,
+                        })
+                    }
+                }
+            }
+            .None => {}
+        }
+        if (is_test_file_path(entry.path) || has_test_sym) && !seen_test_files.contains(entry.path) {
+            seen_test_files.insert(entry.path.clone(), true)
+        }
+    }
+    tests.sort_by { a, b => cmp_affected_test(a, b) }
+    TestSelection { test_files: seen_test_files.keys_cloned(), tests: tests }
+}
+
+priv fn clamp_options(opts: ClosureOptions) -> ClosureOptions {
+    let max_depth = if opts.max_depth > MAX_CLOSURE_DEPTH { MAX_CLOSURE_DEPTH } else { opts.max_depth }
+    let max_files = if opts.max_files == 0 || opts.max_files > MAX_CLOSURE_FILES { MAX_CLOSURE_FILES } else { opts.max_files }
+    ClosureOptions { max_depth: max_depth, max_files: max_files, include_unmatched_calls: opts.include_unmatched_calls }
+}
+
+fn normalise_unique_paths(raw_paths: [str]) -> Vec<str> fails { AnalysisError } {
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..raw_paths.len() {
+        let norm = normalise_analysis_path(raw_paths[i])?
+        if !seen.contains(norm) { seen.insert(norm, true) }
+    }
+    seen.keys_cloned()
+}
+
+fn index_file_paths(graph: sightline.model.RepoGraph) -> std.BTreeMap<str, u64> {
+    let m: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..graph.files.len() { m.insert(graph.files[i].path.clone(), i) }
+    m
+}
+
+/// Appends `val` to `m[key]` in `O(log K)` time assuming non-decreasing `val` order.
+priv fn push_u64_monotonic(mut m: std.BTreeMap<u64, Vec<u64>>, key: u64, val: u64) {
+    let list = match m.remove(key) { .Some(v) => v, .None => [] }
+    let n = list.len()
+    if n == 0 || list[n - 1] != val { list.push(val) }
+    m.insert(key, list)
+}
+
+/// Appends `val` to `m[key]` in `O(log K)` time assuming non-decreasing `val` order.
+priv fn push_str_u64_monotonic(mut m: std.BTreeMap<str, Vec<u64>>, key: str, val: u64) {
+    if key.is_empty() { return }
+    let list = match m.remove(key) { .Some(v) => v, .None => [] }
+    let n = list.len()
+    if n == 0 || list[n - 1] != val { list.push(val) }
+    m.insert(key.clone(), list)
+}
+
+priv fn build_lookup_maps(graph: sightline.model.RepoGraph) -> LookupMaps {
+    let path_to_idx: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let sym_to_idx: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let name_to_idxs: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    let mod_to_idxs: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..graph.files.len() {
+        let f = graph.files[i]
+        path_to_idx.insert(f.path.clone(), i)
+        for j in 0..f.symbols.len() {
+            let s = f.symbols[j]
+            sym_to_idx.insert(s.id.value.clone(), i)
+            if s.kind == .Module {
+                push_str_u64_monotonic(mut mod_to_idxs, s.name, i)
+                if s.qualified_name != s.name { push_str_u64_monotonic(mut mod_to_idxs, s.qualified_name, i) }
+            } else if s.kind != .Test {
+                push_str_u64_monotonic(mut name_to_idxs, s.name, i)
+                if s.qualified_name != s.name { push_str_u64_monotonic(mut name_to_idxs, s.qualified_name, i) }
+            }
+        }
+    }
+    LookupMaps {
+        path_to_idx: path_to_idx, sym_to_idx: sym_to_idx,
+        name_to_idxs: name_to_idxs, mod_to_idxs: mod_to_idxs,
+    }
+}
+
+priv fn build_reverse_adj(
+    graph: sightline.model.RepoGraph, maps: LookupMaps, include_unmatched_calls: bool,
+) -> RevAdj {
+    let imp_to: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+    let call_to: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..graph.files.len() {
+        let f = graph.files[i]
+        for j in 0..f.imports.len() {
+            let targets = resolve_import_targets(f.imports[j], maps)
+            for k in 0..targets.len() {
+                if targets[k] != i { push_u64_monotonic(mut imp_to, targets[k], i) }
+            }
+        }
+        for j in 0..f.calls.len() {
+            let callees = resolve_call_targets(f.calls[j], maps, include_unmatched_calls)
+            for k in 0..callees.len() {
+                if callees[k] != i { push_u64_monotonic(mut call_to, callees[k], i) }
+            }
+        }
+    }
+    RevAdj { imp_to: imp_to, call_to: call_to }
+}
+
+priv fn resolve_import_targets(edge: sightline.model.ImportEdge, maps: LookupMaps) -> Vec<u64> {
+    let seen: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    let out: Vec<u64> = []
+    match maps.mod_to_idxs.get_view(edge.target) {
+        .Some(idxs) => for i in 0..idxs.len() {
+            let idx = idxs[i]
+            if !seen.contains(idx) { seen.insert(idx, true); out.push(idx) }
+        },
+        .None => {}
+    }
+    let cands = import_path_candidates(edge.from_path, edge.target, edge.is_relative)
+    for i in 0..cands.len() {
+        match maps.path_to_idx.get_cloned(cands[i]) {
+            .Some(idx) => if !seen.contains(idx) { seen.insert(idx, true); out.push(idx) },
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn resolve_call_targets(
+    edge: sightline.model.CallEdge, maps: LookupMaps, include_unmatched_calls: bool,
+) -> Vec<u64> {
+    match edge.callee_id {
+        .Some(cid) => match maps.sym_to_idx.get_cloned(cid.value) { .Some(idx) => [idx], .None => [] },
+        .None => {
+            if !include_unmatched_calls { return [] }
+            match maps.name_to_idxs.get_cloned(edge.callee_name) { .Some(idxs) => idxs, .None => [] }
+        },
+    }
+}
+
+priv fn import_path_candidates(from_path: str, target: str, is_relative: bool) -> Vec<str> {
+    let bases: Vec<str> = []
+    let cleaned = target.replace("::", "/")
+    if is_relative {
+        let dir = path_dirname(from_path)
+        let joined = if dir.is_empty() { cleaned.clone() } else { "${dir}/${cleaned}" }
+        match resolve_relative_segments(joined) { .Some(n) => bases.push(n), .None => {} }
+    } else {
+        match resolve_relative_segments(cleaned) { .Some(n) => bases.push(n), .None => {} }
+        if cleaned.contains(".") && !cleaned.contains("/") {
+            match resolve_relative_segments(cleaned.replace(".", "/")) { .Some(n) => bases.push(n), .None => {} }
+        }
+    }
+    let out: Vec<str> = []
+    let suffixes: Vec<str> = [
+        "", ".blood", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi",
+        "/index.ts", "/index.tsx", "/index.js", "/mod.rs", "/__init__.py",
+    ]
+    for i in 0..bases.len() {
+        for j in 0..suffixes.len() {
+            let cand = "${bases[i]}${suffixes[j]}"
+            if !out.contains(cand) { out.push(cand) }
+        }
+    }
+    out
+}
+
+priv fn resolve_relative_segments(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\\") { return .None }
+    let parts = raw.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if stack.is_empty() { return .None }
+            let _ = stack.pop() catch { _ => "" }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    if stack.is_empty() { return .None }
+    .Some(std.text.join(stack, "/"))
+}
+
+priv fn seed_bfs(norm_seeds: [str], maps: LookupMaps, max_files: u64, mut state: BfsState) {
+    for i in 0..norm_seeds.len() {
+        match maps.path_to_idx.get_cloned(norm_seeds[i]) {
+            .Some(idx) => {
+                if state.visited.contains(idx) { continue }
+                if state.visited.len() >= max_files { state.truncated = true; return }
+                state.visited.insert(idx, 0)
+                state.kinds.insert(idx, .Seed)
+                state.queue.push(idx)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn run_bfs(adj: RevAdj, max_depth: u64, max_files: u64, mut state: BfsState) {
+    while state.head < state.queue.len() {
+        let cur = state.queue[state.head]
+        state.head += 1
+        let cur_dist = match state.visited.get_cloned(cur) { .Some(d) => d, .None => 0 }
+        expand_neighbors(adj.imp_to, cur, cur_dist + 1, max_depth, max_files, .ReverseImport, mut state)
+        expand_neighbors(adj.call_to, cur, cur_dist + 1, max_depth, max_files, .ReverseCall, mut state)
+    }
+}
+
+priv fn expand_neighbors(
+    table: std.BTreeMap<u64, Vec<u64>>, cur: u64, next_dist: u64,
+    max_depth: u64, max_files: u64, kind: ImpactKind, mut state: BfsState,
+) {
+    let .Some(nbrs) = table.get_view(cur) else { return }
+    for i in 0..nbrs.len() {
+        let nxt = nbrs[i]
+        if state.visited.contains(nxt) { continue }
+        if next_dist > max_depth || state.visited.len() >= max_files { state.truncated = true; continue }
+        state.visited.insert(nxt, next_dist)
+        state.kinds.insert(nxt, kind)
+        state.queue.push(nxt)
+    }
+}
+
+priv fn materialise_closure(
+    graph: sightline.model.RepoGraph, norm_seeds: [str], maps: LookupMaps, state: BfsState,
+) -> ImpactClosure {
+    let entries: Vec<ImpactEntry> = []
+    let seen_paths: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let visited_entries = state.visited.entries_cloned()
+    for i in 0..visited_entries.len() {
+        let (idx, dist) = visited_entries[i]
+        let path = graph.files[idx].path.clone()
+        let kind: ImpactKind = match state.kinds.get_cloned(idx) { .Some(k) => k, .None => .ReverseImport }
+        seen_paths.insert(path.clone(), true)
+        entries.push(ImpactEntry { path: path, distance: dist, kind: kind })
+    }
+    let truncated = state.truncated
+    let symbols: Vec<str> = []
+    let sym_seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..entries.len() {
+        if truncated && symbols.len() >= MAX_IMPACTED_SYMBOLS { break }
+        let .Some(idx) = maps.path_to_idx.get_cloned(entries[i].path) else { continue }
+        let syms = graph.files[idx].symbols
+        for j in 0..syms.len() {
+            let sid = syms[j].id.value
+            if sym_seen.contains(sid) { continue }
+            if symbols.len() >= MAX_IMPACTED_SYMBOLS { truncated = true; break }
+            sym_seen.insert(sid.clone(), true)
+            symbols.push(sid.clone())
+        }
+    }
+    entries.sort_by { a, b => cmp_impact_entry(a, b) }
+    symbols.sort_by { a, b => std.text.cmp(a, b) }
+    ImpactClosure {
+        seed_files: norm_seeds.to_vec(), impacted_files: seen_paths.keys_cloned(),
+        entries: entries, impacted_symbols: symbols, truncated: truncated,
+    }
+}
+
+priv fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+priv fn cmp_impact_entry(a: ImpactEntry, b: ImpactEntry) -> Ordering {
+    if a.distance != b.distance { return cmp_u64_asc(a.distance, b.distance) }
+    std.text.cmp(a.path, b.path)
+}
+priv fn cmp_affected_test(a: AffectedTest, b: AffectedTest) -> Ordering {
+    if a.distance != b.distance { return cmp_u64_asc(a.distance, b.distance) }
+    if a.path != b.path { return std.text.cmp(a.path, b.path) }
+    std.text.cmp(a.symbol_id, b.symbol_id)
+}
+priv fn path_dirname(path: str) -> str {
+    let slash = std.text.rfind(path, "/") catch { NotFound => return "" }
+    path[0..slash].clone()
+}
+priv fn path_basename(path: str) -> str {
+    let slash = std.text.rfind(path, "/") catch { NotFound => return path.clone() }
+    path[(slash + 1)..path.len()].clone()
+}
