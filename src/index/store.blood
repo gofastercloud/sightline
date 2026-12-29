@@ -1,0 +1,425 @@
+/// Security-hardened, content-hashed incremental RepoGraph indexer backed by `bsqlite` WAL.
+///
+/// Enforces strict repo-root confinement via intermediate-directory `lstat` checks, leaf
+/// `O_NOFOLLOW | O_NONBLOCK` opens, post-open `fstat` + `realpath` re-verification matching
+/// `(dev, inode)` before reading, SHA-256 caching, hard DoS bounds, and polyglot dispatch.
+namespace sightline.index
+
+/// Default maximum directory traversal depth beneath a repository root.
+pub const DEFAULT_MAX_DIR_DEPTH: u64 = 64
+const MAX_CACHED_JSON_BYTES: u64 = 16777216
+const MAX_DIR_ENTRIES: u64 = 100000
+const READ_CHUNK_BYTES: u64 = 65536
+
+/// Fail-closed error taxonomy for confined filesystem reads, parsing, and SQLite caching.
+@derive(Copy, Eq, Show)
+pub enum IndexError {
+    InvalidPath, PathTraversal, SymlinkDenied, NotRegularFile
+    FileTooLarge, TooManyFiles, DirTooDeep, InvalidUtf8
+    IoFailed, DbFailed, GraphInvalid(sightline.model.GraphError)
+}
+
+/// Configurable denial-of-service bounds applied during repository indexing.
+@derive(Copy, Eq, Show)
+pub struct IndexLimits {
+    pub max_files: u64
+    pub max_file_bytes: u64
+    pub max_dir_depth: u64
+}
+
+/// Returns the default repository indexing bounds aligned with `sightline.model`.
+pub fn IndexLimits.default() -> IndexLimits {
+    IndexLimits {
+        max_files: sightline.model.MAX_FILES_PER_REPO,
+        max_file_bytes: sightline.model.MAX_FILE_BYTES,
+        max_dir_depth: DEFAULT_MAX_DIR_DEPTH,
+    }
+}
+
+/// Result summary emitted by an incremental repository indexing pass.
+@derive(Eq, Show)
+pub struct IndexResult {
+    pub graph: sightline.model.RepoGraph
+    pub files_parsed: u64
+    pub cache_hits: u64
+    pub files_removed: u64
+}
+
+priv struct CachedRow { path: str, content_hash: str, json: str }
+priv struct PendingUpsert {
+    path: str, content_hash: str, language: str, byte_len: u64, line_count: u64, json: str,
+}
+priv struct WalkCtx { max_files: u64, max_dir_depth: u64, paths: Vec<str> }
+
+/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+/// Resolves `repo_root` to its canonical directory path without trailing slash.
+pub fn canonicalise_root(repo_root: str) -> str needs { std.sys.Fs } fails { IndexError } {
+    if !is_valid_path_text(repo_root, sightline.model.MAX_PATH_BYTES * 8) { fail .InvalidPath }
+    let resolved = std.sys.Fs.resolve(repo_root) catch { _ => fail .IoFailed }
+    if resolved.is_empty() { fail .InvalidPath }
+    let st = std.sys.Fs.lstat(resolved) catch { _ => fail .IoFailed }
+    if st.kind != .Dir { fail .InvalidPath }
+    if resolved.len() > 1 && resolved.ends_with("/") {
+        return resolved[0..resolved.len() - 1].clone()
+    }
+    resolved.clone()
+}
+
+/// Validates a repo-relative path and splits it into single, traversal-free components.
+pub fn split_safe_rel_path(rel_path: str) -> Vec<str> fails { IndexError } {
+    if !is_valid_path_text(rel_path, sightline.model.MAX_PATH_BYTES) { fail .InvalidPath }
+    if rel_path.starts_with("/") || rel_path.contains("\\") { fail .PathTraversal }
+    let raw = rel_path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw.len() {
+        let seg = raw[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { fail .PathTraversal }
+        if parts.len() >= DEFAULT_MAX_DIR_DEPTH { fail .DirTooDeep }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { fail .InvalidPath }
+    parts
+}
+
+/// Checks whether a canonical `resolved` path sits strictly beneath `canon_root`.
+pub fn is_within_root(canon_root: str, resolved: str) -> bool {
+    if canon_root == "/" { return resolved.starts_with("/") && resolved.len() > 1 }
+    resolved.starts_with("${canon_root}/")
+}
+
+/// Reads a regular file strictly confined inside `repo_root` without following symlinks.
+///
+/// Closes intermediate-directory symlink TOCTOU races by validating every directory prefix
+/// via `lstat`, opening the leaf with `.ReadNonBlockNoFollow`, and re-verifying the opened
+/// descriptor's `(dev, inode)` against the post-open `realpath` inside `canon_root` before
+/// reading any bytes.
+pub fn read_confined_file(
+    repo_root: str, rel_path: str, max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { IndexError } {
+    let canon_root = canonicalise_root(repo_root)?
+    let parts = split_safe_rel_path(rel_path)?
+    read_confined_from_canon(canon_root, parts, max_bytes)?
+}
+
+/// Reads a regular file relative to a pre-canonicalised `canon_root` without symlinks.
+pub fn read_confined_from_canon(
+    canon_root: str, parts: [str], max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { IndexError } {
+    if parts.is_empty() { fail .InvalidPath }
+    if max_bytes > sightline.model.MAX_FILE_BYTES { fail .FileTooLarge }
+    check_intermediate_dirs(canon_root, parts)?
+    let full_path = join_parts(canon_root, parts)
+    let pre_st = std.sys.Fs.lstat(full_path) catch { _ => fail .IoFailed }
+    if pre_st.kind == .Symlink { fail .SymlinkDenied }
+    if pre_st.kind != .File { fail .NotRegularFile }
+    if pre_st.len > max_bytes { fail .FileTooLarge }
+    let fd = std.sys.Fs.open(full_path, .ReadNonBlockNoFollow) catch { err => fail map_open_err(err) }
+    let read_res = try { verify_and_read_fd(canon_root, parts, full_path, fd, max_bytes)? }
+    std.sys.Fs.close_quiet(move fd)
+    read_res?
+}
+
+/// Verifies every intermediate directory prefix is a real directory (never a symlink).
+pub fn check_intermediate_dirs(canon_root: str, parts: [str]) needs { std.sys.Fs } fails { IndexError } {
+    if parts.len() <= 1 { return }
+    let cur = canon_root.clone()
+    for i in 0..(parts.len() - 1) {
+        let seg = parts[i]
+        if !is_single_segment(seg) { fail .PathTraversal }
+        cur = if cur == "/" { "/${seg}" } else { "${cur}/${seg}" }
+        let st = std.sys.Fs.lstat(cur) catch { _ => fail .IoFailed }
+        if st.kind == .Symlink { fail .SymlinkDenied }
+        if st.kind != .Dir { fail .NotRegularFile }
+    }
+}
+
+/// Re-verifies after opening `fd` that no intermediate symlink was traversed and that
+/// the canonical path beneath `canon_root` still resolves to the exact same `(dev, inode)`.
+pub fn verify_fd_confined(
+    canon_root: str, parts: [str], full_path: str, fd_st: std.sys.Stat,
+) needs { std.sys.Fs } fails { IndexError } {
+    if fd_st.kind == .Symlink { fail .SymlinkDenied }
+    if fd_st.kind != .File { fail .NotRegularFile }
+    check_intermediate_dirs(canon_root, parts)?
+    let resolved = std.sys.Fs.resolve(full_path) catch { _ => fail .SymlinkDenied }
+    if !is_within_root(canon_root, resolved) { fail .SymlinkDenied }
+    let post_st = std.sys.Fs.lstat(resolved) catch { _ => fail .SymlinkDenied }
+    if post_st.kind != .File { fail .SymlinkDenied }
+    if post_st.dev != fd_st.dev || post_st.inode != fd_st.inode { fail .SymlinkDenied }
+}
+
+/// Dispatches `source` to the appropriate polyglot parser for `lang`.
+pub fn dispatch_parse(
+    lang: sightline.model.Language, rel_path: str, source: str,
+) -> sightline.model.FileIndex fails { IndexError } {
+    let parsed = try {
+        match lang {
+            .Blood => sightline.parser.parse_blood(rel_path, source)?,
+            .Rust => sightline.parser.parse_rust(rel_path, source)?,
+            .Go => sightline.parser.parse_go(rel_path, source)?,
+            .TypeScript => sightline.parser.parse_typescript(rel_path, source)?,
+            .Python => sightline.parser.parse_python(rel_path, source)?,
+        }
+    }
+    match parsed {
+        .Ok(fi) => fi,
+        .Err(err) => fail .GraphInvalid(err),
+    }
+}
+
+/// Opens (or initialises) the WAL-mode `bsqlite` index store at `db_path`.
+pub fn open_index_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { IndexError } {
+    if !is_valid_path_text(db_path, sightline.model.MAX_PATH_BYTES * 8) { fail .InvalidPath }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => fail .DbFailed }
+    let init_res = try { init_schema(mut db)? }
+    match init_res {
+        .Ok(()) => db,
+        .Err(err) => { db.close(); fail err },
+    }
+}
+
+/// Performs an incremental, content-hashed index of `repo_root` persisted in `db_path`.
+pub fn index_repo(
+    repo_root: str, db_path: str, limits: IndexLimits,
+) -> IndexResult needs { std.sys.Fs } fails { IndexError } {
+    let eff = clamp_limits(limits)
+    let canon_root = canonicalise_root(repo_root)?
+    let paths = walk_supported_files(canon_root, eff)?
+    let db = open_index_db(db_path)?
+    let run_res = try { run_incremental_index(canon_root, mut db, paths, eff)? }
+    db.close()
+    run_res?
+}
+
+priv fn verify_and_read_fd(
+    canon_root: str, parts: [str], full_path: str, fd: std.os.Fd, max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { IndexError } {
+    let fd_st = std.sys.Fs.stat_fd(fd) catch { _ => fail .IoFailed }
+    verify_fd_confined(canon_root, parts, full_path, fd_st)?
+    if fd_st.len > max_bytes { fail .FileTooLarge }
+    read_fd_bounded(fd, max_bytes)?
+}
+
+priv fn read_fd_bounded(fd: std.os.Fd, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { IndexError } {
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let remaining = (max_bytes + 1) - out.len()
+        let want = if remaining < READ_CHUNK_BYTES { remaining } else { READ_CHUNK_BYTES }
+        let n = std.sys.Fs.read_some_max(fd, mut chunk, want) catch { _ => fail .IoFailed }
+        if n == 0 { break }
+        out.push_bytes(chunk.view_of())
+        if out.len() > max_bytes { fail .FileTooLarge }
+    }
+    out.into_vec()
+}
+
+priv fn map_open_err(err: std.sys.IoError) -> IndexError {
+    match err.kind {
+        .Other { code } => if code == std.os.ELOOP { .SymlinkDenied } else { .IoFailed },
+        .Invalid => .SymlinkDenied,
+        _ => .IoFailed,
+    }
+}
+
+priv fn join_parts(canon_root: str, parts: [str]) -> str {
+    let out = canon_root.clone()
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        out = if out == "/" { "/${seg}" } else { "${out}/${seg}" }
+    }
+    out
+}
+
+priv fn clamp_limits(limits: IndexLimits) -> IndexLimits {
+    let max_files = if limits.max_files > sightline.model.MAX_FILES_PER_REPO {
+        sightline.model.MAX_FILES_PER_REPO
+    } else { limits.max_files }
+    let max_bytes = if limits.max_file_bytes > sightline.model.MAX_FILE_BYTES {
+        sightline.model.MAX_FILE_BYTES
+    } else { limits.max_file_bytes }
+    let max_depth = if limits.max_dir_depth == 0 || limits.max_dir_depth > DEFAULT_MAX_DIR_DEPTH {
+        DEFAULT_MAX_DIR_DEPTH
+    } else { limits.max_dir_depth }
+    IndexLimits { max_files: max_files, max_file_bytes: max_bytes, max_dir_depth: max_depth }
+}
+
+priv fn walk_supported_files(
+    canon_root: str, limits: IndexLimits,
+) -> Vec<str> needs { std.sys.Fs } fails { IndexError } {
+    let ctx = WalkCtx { max_files: limits.max_files, max_dir_depth: limits.max_dir_depth, paths: [] }
+    walk_dir(canon_root, canon_root, "", 0, mut ctx)?
+    ctx.paths.sort_by { a, b => std.text.cmp(a, b) }
+    ctx.paths
+}
+
+priv fn walk_dir(
+    canon_root: str, cur_dir: str, prefix: str, depth: u64, mut ctx: WalkCtx,
+) needs { std.sys.Fs } fails { IndexError } {
+    if depth > ctx.max_dir_depth { fail .DirTooDeep }
+    let entries = std.sys.Fs.list(cur_dir) catch { _ => fail .IoFailed }
+    if entries.len() > MAX_DIR_ENTRIES { fail .TooManyFiles }
+    for i in 0..entries.len() {
+        walk_entry(canon_root, cur_dir, prefix, entries[i].name, depth, mut ctx)?
+    }
+}
+
+priv fn walk_entry(
+    canon_root: str, cur_dir: str, prefix: str, name: str, depth: u64, mut ctx: WalkCtx,
+) needs { std.sys.Fs } fails { IndexError } {
+    if should_skip_entry(name) { return }
+    let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+    if rel.len() > sightline.model.MAX_PATH_BYTES { fail .InvalidPath }
+    let abs = if cur_dir == "/" { "/${name}" } else { "${cur_dir}/${name}" }
+    let st = std.sys.Fs.lstat(abs) catch { _ => return }
+    if st.kind == .Symlink { return }
+    if st.kind == .Dir {
+        let resolved = std.sys.Fs.resolve(abs) catch { _ => return }
+        if !is_within_root(canon_root, resolved) { return }
+        walk_dir(canon_root, abs, rel, depth + 1, mut ctx)?
+        return
+    }
+    if st.kind != .File || sightline.model.Language.from_path(rel).is_none() { return }
+    if ctx.paths.len() >= ctx.max_files { fail .TooManyFiles }
+    ctx.paths.push(rel)
+}
+
+priv fn should_skip_entry(name: str) -> bool {
+    name == "." || name == ".." || name == ".git" || name == "node_modules"
+        || name == "target" || name == "__pycache__" || name == ".sightline"
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { IndexError } {
+    let _ = db.exec("PRAGMA journal_mode = WAL;") catch { _ => fail .DbFailed }
+    let _ = db.exec("PRAGMA synchronous = NORMAL;") catch { _ => fail .DbFailed }
+    db.set_busy_timeout(std.time.millis(5000))
+    let ddl = "CREATE TABLE IF NOT EXISTS file_cache (path TEXT PRIMARY KEY NOT NULL, content_hash TEXT NOT NULL, language TEXT NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, file_index_json TEXT NOT NULL)"
+    let _ = db.exec(ddl) catch { _ => fail .DbFailed }
+}
+
+priv fn load_cache_rows(mut db: bsqlite.Database) -> Vec<CachedRow> needs { std.sys.Fs } fails { IndexError } {
+    let rs = db.query("SELECT path, content_hash, file_index_json FROM file_cache") catch { _ => fail .DbFailed }
+    let rows: Vec<CachedRow> = []
+    for i in 0..rs.len() {
+        let .Some(pv) = rs.cell(i, 0) else { fail .DbFailed }
+        let .Some(hv) = rs.cell(i, 1) else { fail .DbFailed }
+        let .Some(jv) = rs.cell(i, 2) else { fail .DbFailed }
+        let .Some(p) = pv.as_str() else { fail .DbFailed }
+        let .Some(h) = hv.as_str() else { fail .DbFailed }
+        let .Some(j) = jv.as_str() else { fail .DbFailed }
+        if j.len() > MAX_CACHED_JSON_BYTES { continue }
+        rows.push(CachedRow { path: p.clone(), content_hash: h.clone(), json: j.clone() })
+    }
+    rows
+}
+
+priv fn find_cached(rows: [CachedRow], path: str, content_hash: str) -> Option<sightline.model.FileIndex> {
+    for i in 0..rows.len() {
+        if rows[i].path == path && rows[i].content_hash == content_hash {
+            let decoded = std.json.decode<sightline.model.FileIndex>(rows[i].json) catch { _ => return .None }
+            if decoded.path == path && decoded.content_hash == content_hash { return .Some(decoded) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn run_incremental_index(
+    canon_root: str, mut db: bsqlite.Database, paths: [str], limits: IndexLimits,
+) -> IndexResult needs { std.sys.Fs } fails { IndexError } {
+    let cached = load_cache_rows(mut db)?
+    let indexed: Vec<sightline.model.FileIndex> = []
+    let upserts: Vec<PendingUpsert> = []
+    let parsed_count: u64 = 0; let hit_count: u64 = 0
+    for i in 0..paths.len() {
+        let rel = paths[i]
+        let .Some(lang) = sightline.model.Language.from_path(rel) else { continue }
+        let parts = split_safe_rel_path(rel)?
+        let bytes = read_confined_from_canon(canon_root, parts, limits.max_file_bytes)?
+        let digest = sha256_hex(bytes)
+        match find_cached(cached, rel, digest) {
+            .Some(fi) => { hit_count += 1; indexed.push(fi) }
+            .None => {
+                let text = std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidUtf8 }
+                let raw = dispatch_parse(lang, rel, text)?
+                let fi = sightline.model.FileIndex.new(
+                    raw.path, raw.language, digest, raw.byte_len, raw.line_count,
+                    raw.symbols, raw.imports, raw.calls,
+                ) catch { err => fail .GraphInvalid(err) }
+                upserts.push(PendingUpsert {
+                    path: rel.clone(), content_hash: digest, language: lang.as_str(),
+                    byte_len: fi.byte_len, line_count: fi.line_count, json: std.json.encode(fi),
+                })
+                parsed_count += 1
+                indexed.push(fi)
+            }
+        }
+    }
+    let stale = collect_stale_paths(cached, paths)
+    let removed_count = stale.len()
+    persist_changes(mut db, upserts, stale)?
+    let graph = sightline.model.RepoGraph.new(indexed) catch { err => fail .GraphInvalid(err) }
+    IndexResult { graph: graph, files_parsed: parsed_count, cache_hits: hit_count, files_removed: removed_count }
+}
+
+priv fn collect_stale_paths(cached: [CachedRow], current: [str]) -> Vec<str> {
+    let stale: Vec<str> = []
+    for i in 0..cached.len() {
+        if !contains_str(current, cached[i].path) { stale.push(cached[i].path.clone()) }
+    }
+    stale
+}
+
+priv fn contains_str(items: [str], target: str) -> bool {
+    for i in 0..items.len() { if items[i] == target { return true } }
+    false
+}
+
+priv fn persist_changes(
+    mut db: bsqlite.Database, upserts: [PendingUpsert], stale: [str],
+) needs { std.sys.Fs } fails { IndexError } {
+    if upserts.is_empty() && stale.is_empty() { return }
+    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .DbFailed }
+    apply_changes(mut db, upserts, stale) catch { err => {
+        match (try { db.exec("ROLLBACK")? }) { _ => {} }
+        fail err
+    } }
+    let _ = db.exec("COMMIT") catch { _ => fail .DbFailed }
+}
+
+priv fn apply_changes(
+    mut db: bsqlite.Database, upserts: [PendingUpsert], stale: [str],
+) needs { std.sys.Fs } fails { IndexError } {
+    let ins = "INSERT OR REPLACE INTO file_cache (path, content_hash, language, byte_len, line_count, file_index_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    for i in 0..upserts.len() {
+        let u = upserts[i]
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(u.path), bsqlite.OwnedVal.text(u.content_hash),
+            bsqlite.OwnedVal.text(u.language), .Int(u.byte_len.to_i64()),
+            .Int(u.line_count.to_i64()), bsqlite.OwnedVal.text(u.json),
+        ]
+        let _ = db.exec_params(ins, params) catch { _ => fail .DbFailed }
+    }
+    let del = "DELETE FROM file_cache WHERE path = ?1"
+    for j in 0..stale.len() {
+        let _ = db.exec_params(del, [bsqlite.OwnedVal.text(stale[j])]) catch { _ => fail .DbFailed }
+    }
+}
+
+priv fn is_single_segment(seg: str) -> bool {
+    is_valid_path_text(seg, sightline.model.MAX_PATH_BYTES)
+        && seg != "." && seg != ".." && !seg.contains("/") && !seg.contains("\\")
+}
+
+priv fn is_valid_path_text(s: str, max_bytes: u64) -> bool {
+    if s.is_empty() || s.len() > max_bytes { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}

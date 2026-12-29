@@ -1,0 +1,210 @@
+/// Deterministic unit tests for `sightline.index` confined reader and incremental indexer.
+/// Uses isolated temporary directories with zero wall-clock sleeps or timing assertions.
+namespace sightline.index
+
+fn make_temp_pair(label: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = "/tmp"
+    let (pid, seq) = std.sys.Fs.temp_seed(label)
+    let repo = "${base}/sl_idx_${label}_${pid}_${seq}_repo"
+    let outside = "${base}/sl_idx_${label}_${pid}_${seq}_out"
+    std.sys.Fs.remove_tree(repo) catch { _ => {} }
+    std.sys.Fs.remove_tree(outside) catch { _ => {} }
+    std.sys.Fs.create_dir(repo)?
+    std.sys.Fs.create_dir(outside)?
+    (std.sys.Fs.resolve(repo)?, std.sys.Fs.resolve(outside)?)
+}
+
+fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { _ => {} }
+}
+
+fn expect_index_err<T>(res: Result<T, IndexError>, want: IndexError) {
+    match res {
+        .Ok(_) => assert(false),
+        .Err(err) => assert(err == want),
+    }
+}
+
+test "split_safe_rel_path rejects traversal absolute backslash and control chars" {
+    let ok = split_safe_rel_path("src/./index//store.blood")?
+    assert(ok.len() == 3 && ok[0] == "src" && ok[1] == "index" && ok[2] == "store.blood")
+
+    expect_index_err(try { split_safe_rel_path("")? }, .InvalidPath)
+    expect_index_err(try { split_safe_rel_path(".")? }, .InvalidPath)
+    expect_index_err(try { split_safe_rel_path("../escape.blood")? }, .PathTraversal)
+    expect_index_err(try { split_safe_rel_path("src/../../escape.blood")? }, .PathTraversal)
+    expect_index_err(try { split_safe_rel_path("/etc/hosts")? }, .PathTraversal)
+    expect_index_err(try { split_safe_rel_path("src\\store.blood")? }, .PathTraversal)
+    expect_index_err(try { split_safe_rel_path("src/bad\u{0000}.blood")? }, .InvalidPath)
+}
+
+test "is_within_root prevents prefix collision escapes" {
+    assert(is_within_root("/tmp/repo", "/tmp/repo/src/a.blood"))
+    assert(!is_within_root("/tmp/repo", "/tmp/repo"))
+    assert(!is_within_root("/tmp/repo", "/tmp/repo_evil/a.blood"))
+    assert(!is_within_root("/tmp/repo", "/tmp/other/a.blood"))
+    assert(is_within_root("/", "/a.blood"))
+    assert(!is_within_root("/", "/"))
+}
+
+test "sha256_hex computes canonical NIST digest" {
+    let empty_bytes = std.bytes.of_str("")
+    assert(sha256_hex(empty_bytes.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    let abc_bytes = std.bytes.of_str("abc")
+    assert(sha256_hex(abc_bytes.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "read_confined_file reads regular files and rejects leaf symlinks and oversized files" {
+    provide { std.sys.SystemFs } {
+        let (repo, outside) = make_temp_pair("leaf")?
+        std.sys.Fs.create_dir("${repo}/sub")?
+        write_text_file("${repo}/sub/ok.blood", "pub fn alpha() {}\n")?
+        write_text_file("${outside}/other.blood", "outside sentinel\n")?
+        std.sys.Fs.symlink("${outside}/other.blood", "${repo}/link.blood")?
+
+        let raw = read_confined_file(repo, "sub/ok.blood", 4096)?
+        let text = std.text.from_utf8_slice(raw)?
+        assert(text == "pub fn alpha() {}\n")
+
+        expect_index_err(try { read_confined_file(repo, "link.blood", 4096)? }, .SymlinkDenied)
+        expect_index_err(try { read_confined_file(repo, "sub/ok.blood", 4)? }, .FileTooLarge)
+        expect_index_err(try { read_confined_file(repo, "sub", 4096)? }, .NotRegularFile)
+
+        cleanup_dir(repo)
+        cleanup_dir(outside)
+    }
+}
+
+test "read_confined_file rejects intermediate directory symlink" {
+    provide { std.sys.SystemFs } {
+        let (repo, outside) = make_temp_pair("inter")?
+        write_text_file("${outside}/probe.blood", "outside data\n")?
+        std.sys.Fs.symlink(outside, "${repo}/sub")?
+
+        let res = try { read_confined_file(repo, "sub/probe.blood", 4096)? }
+        let denied = match res {
+            .Ok(_) => false,
+            .Err(err) => err == .SymlinkDenied,
+        }
+        assert(denied)
+
+        cleanup_dir(repo)
+        cleanup_dir(outside)
+    }
+}
+
+fn open_stat_and_close(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let st_res = try { std.sys.Fs.stat_fd(fd)? }
+    std.sys.Fs.close_quiet(move fd)
+    st_res?
+}
+
+test "verify_fd_confined blocks swapped intermediate directory symlink TOCTOU" {
+    provide { std.sys.SystemFs } {
+        let (repo, outside) = make_temp_pair("toctou")?
+        std.sys.Fs.create_dir("${repo}/sub")?
+        write_text_file("${repo}/sub/target.blood", "pub fn safe_fn() {}\n")?
+        write_text_file("${outside}/target.blood", "outside sentinel\n")?
+
+        let canon_root = canonicalise_root(repo)?
+        let parts = split_safe_rel_path("sub/target.blood")?
+        let full_path = "${canon_root}/sub/target.blood"
+
+        // Phase 1: intermediate directory check and post-open verification pass before swap.
+        check_intermediate_dirs(canon_root, parts)?
+        let safe_st = open_stat_and_close(full_path)?
+        let res_before_swap = try { verify_fd_confined(canon_root, parts, full_path, safe_st)? }
+        let ok_before = match res_before_swap {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        assert(ok_before)
+
+        // Attacker swaps `repo/sub` -> symlink to `outside` between open and re-verification.
+        std.sys.Fs.rename("${repo}/sub", "${repo}/sub_orig")?
+        std.sys.Fs.symlink(outside, "${repo}/sub")?
+        let res_post_swap = try { verify_fd_confined(canon_root, parts, full_path, safe_st)? }
+        let denied_post_swap = match res_post_swap {
+            .Ok(_) => false,
+            .Err(err) => err == .SymlinkDenied,
+        }
+        assert(denied_post_swap)
+
+        // Also block double-swap (A -> B -> A): fd opened against `outside/target.blood`,
+        // then `repo/sub` restored to real dir; `(dev, inode)` mismatch must still fail closed.
+        let outside_st = open_stat_and_close(full_path)?
+        std.sys.Fs.remove("${repo}/sub")?
+        std.sys.Fs.rename("${repo}/sub_orig", "${repo}/sub")?
+        let res_double_swap = try { verify_fd_confined(canon_root, parts, full_path, outside_st)? }
+        let denied_double_swap = match res_double_swap {
+            .Ok(_) => false,
+            .Err(err) => err == .SymlinkDenied,
+        }
+        assert(denied_double_swap)
+
+        cleanup_dir(repo)
+        cleanup_dir(outside)
+    }
+}
+
+test "index_repo dispatches all five languages caches by SHA-256 and prunes removed files" {
+    provide { std.sys.SystemFs } {
+        let (repo, scratch) = make_temp_pair("multi")?
+        let db_path = "${scratch}/sightline_idx.db"
+        std.sys.Fs.create_dir("${repo}/src")?
+        write_text_file("${repo}/src/app.blood", "namespace app\npub fn greet() -> u64 { 1 }\n")?
+        write_text_file("${repo}/src/lib.rs", "pub fn rs_add(a: i32, b: i32) -> i32 { a + b }\n")?
+        write_text_file("${repo}/src/main.go", "package main\nfunc GoRun() {}\n")?
+        write_text_file("${repo}/src/index.ts", "export function tsBuild(): number { return 1 }\n")?
+        write_text_file("${repo}/src/mod.py", "def py_work():\n    return 1\n")?
+
+        let limits = IndexLimits.default()
+        let pass1 = index_repo(repo, db_path, limits)?
+        assert(pass1.files_parsed == 5 && pass1.cache_hits == 0 && pass1.files_removed == 0)
+        assert(pass1.graph.files.len() == 5 && pass1.graph.symbol_count() >= 5)
+
+        let blood_bytes = std.bytes.of_str("namespace app\npub fn greet() -> u64 { 1 }\n")
+        let want_sha = sha256_hex(blood_bytes.view_of())
+        let .Some(bf) = pass1.graph.find_file("src/app.blood") else { assert(false); return }
+        assert(bf.content_hash == want_sha)
+
+        let pass2 = index_repo(repo, db_path, limits)?
+        assert(pass2.files_parsed == 0 && pass2.cache_hits == 5 && pass2.files_removed == 0)
+
+        write_text_file("${repo}/src/mod.py", "def py_work_v2():\n    return 2\n")?
+        std.sys.Fs.remove("${repo}/src/main.go")?
+        let pass3 = index_repo(repo, db_path, limits)?
+        assert(pass3.files_parsed == 1 && pass3.cache_hits == 3 && pass3.files_removed == 1)
+        assert(pass3.graph.files.len() == 4)
+
+        cleanup_dir(repo)
+        cleanup_dir(scratch)
+    }
+}
+
+test "index_repo enforces max_files DoS bound and skips symlinks" {
+    provide { std.sys.SystemFs } {
+        let (repo, scratch) = make_temp_pair("bounds")?
+        let db_path = "${scratch}/bounds.db"
+        write_text_file("${repo}/a.blood", "pub fn a() {}\n")?
+        write_text_file("${repo}/b.blood", "pub fn b() {}\n")?
+        write_text_file("${scratch}/ext.blood", "pub fn ext() {}\n")?
+        std.sys.Fs.symlink("${scratch}/ext.blood", "${repo}/c_link.blood")?
+        std.sys.Fs.symlink(scratch, "${repo}/dir_link")?
+
+        let tight = IndexLimits { max_files: 1, max_file_bytes: 4096, max_dir_depth: 8 }
+        expect_index_err(try { index_repo(repo, db_path, tight)? }, .TooManyFiles)
+
+        let loose = IndexLimits { max_files: 10, max_file_bytes: 4096, max_dir_depth: 8 }
+        let ok = index_repo(repo, db_path, loose)?
+        assert(ok.graph.files.len() == 2)
+
+        cleanup_dir(repo)
+        cleanup_dir(scratch)
+    }
+}
