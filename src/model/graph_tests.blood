@@ -257,3 +257,38 @@ test "over-limit symbol import and call collections fail closed" {
     let calls_err: Option<GraphError> = match calls_res { .Ok(_) => .None, .Err(e) => .Some(e) }
     assert(calls_err == .Some(.TooManyCalls))
 }
+
+test "repo graph find_file binary search handles endpoints gaps and normalisation" {
+    let f1 = sample_file("a/one.blood", .Blood, [], [], [])
+    let f2 = sample_file("c/three.blood", .Blood, [], [], [])
+    let f3 = sample_file("e/five.blood", .Blood, [], [], [])
+    let f4 = sample_file("g/seven.blood", .Blood, [], [], [])
+    let f5 = sample_file("i/nine.blood", .Blood, [], [], [])
+    let graph = RepoGraph.new([f4, f1.clone(), f5, f2, f3])?
+
+    // First, middle, last, and normalised relative path hits.
+    let .Some(hit_first) = RepoGraph.find_file(graph, "a/one.blood") else { assert(false); return }
+    assert(hit_first.path == "a/one.blood")
+    let .Some(hit_mid) = RepoGraph.find_file(graph, "./e//five.blood") else { assert(false); return }
+    assert(hit_mid.path == "e/five.blood")
+    let .Some(hit_last) = RepoGraph.find_file(graph, "i/nine.blood") else { assert(false); return }
+    assert(hit_last.path == "i/nine.blood")
+    assert(RepoGraph.find_file(graph, "c/three.blood").is_some())
+    assert(RepoGraph.find_file(graph, "g/seven.blood").is_some())
+
+    // Missing outside bounds (before first and after last).
+    assert(RepoGraph.find_file(graph, "0/zero.blood").is_none())
+    assert(RepoGraph.find_file(graph, "z/last.blood").is_none())
+
+    // Missing strictly between every adjacent pair.
+    assert(RepoGraph.find_file(graph, "b/two.blood").is_none())
+    assert(RepoGraph.find_file(graph, "d/four.blood").is_none())
+    assert(RepoGraph.find_file(graph, "f/six.blood").is_none())
+    assert(RepoGraph.find_file(graph, "h/eight.blood").is_none())
+
+    // Single-entry graph edge cases.
+    let single = RepoGraph.new([f1])?
+    assert(RepoGraph.find_file(single, "a/one.blood").is_some())
+    assert(RepoGraph.find_file(single, "0/before.blood").is_none())
+    assert(RepoGraph.find_file(single, "b/after.blood").is_none())
+}

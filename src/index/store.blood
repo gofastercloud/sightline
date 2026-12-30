@@ -45,7 +45,20 @@ pub struct IndexResult {
     pub files_removed: u64
 }
 
-priv struct CachedRow { path: str, content_hash: str, json: str }
+/// Source text captured once under repo-root confinement during indexing.
+@derive(Eq, Show)
+pub struct IndexedSource {
+    pub path: str
+    pub content: str
+}
+
+/// Indexing summary paired with captured source files from a single confined read pass.
+@derive(Eq, Show)
+pub struct IndexWithSources {
+    pub result: IndexResult
+    pub sources: Vec<IndexedSource>
+}
+
 priv struct PendingUpsert {
     path: str, content_hash: str, language: str, byte_len: u64, line_count: u64, json: str,
 }
@@ -185,11 +198,24 @@ pub fn open_index_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 pub fn index_repo(
     repo_root: str, db_path: str, limits: IndexLimits,
 ) -> IndexResult needs { std.sys.Fs } fails { IndexError } {
+    index_repo_impl(repo_root, db_path, limits, false)?.result
+}
+
+/// Performs an incremental index while capturing UTF-8 source text in the same confined read pass.
+pub fn index_repo_with_sources(
+    repo_root: str, db_path: str, limits: IndexLimits,
+) -> IndexWithSources needs { std.sys.Fs } fails { IndexError } {
+    index_repo_impl(repo_root, db_path, limits, true)?
+}
+
+priv fn index_repo_impl(
+    repo_root: str, db_path: str, limits: IndexLimits, capture_sources: bool,
+) -> IndexWithSources needs { std.sys.Fs } fails { IndexError } {
     let eff = clamp_limits(limits)
     let canon_root = canonicalise_root(repo_root)?
     let paths = walk_supported_files(canon_root, eff)?
     let db = open_index_db(db_path)?
-    let run_res = try { run_incremental_index(canon_root, mut db, paths, eff)? }
+    let run_res = try { run_incremental_index(canon_root, mut db, paths, eff, capture_sources)? }
     db.close()
     run_res?
 }
@@ -301,82 +327,105 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Index
     let _ = db.exec(ddl) catch { _ => fail .DbFailed }
 }
 
-priv fn load_cache_rows(mut db: bsqlite.Database) -> Vec<CachedRow> needs { std.sys.Fs } fails { IndexError } {
-    let rs = db.query("SELECT path, content_hash, file_index_json FROM file_cache") catch { _ => fail .DbFailed }
-    let rows: Vec<CachedRow> = []
+priv fn load_cache_hashes(
+    mut db: bsqlite.Database,
+) -> std.BTreeMap<str, str> needs { std.sys.Fs } fails { IndexError } {
+    let rs = db.query("SELECT path, content_hash FROM file_cache") catch { _ => fail .DbFailed }
+    let hashes: std.BTreeMap<str, str> = std.BTreeMap.new()
     for i in 0..rs.len() {
         let .Some(pv) = rs.cell(i, 0) else { fail .DbFailed }
         let .Some(hv) = rs.cell(i, 1) else { fail .DbFailed }
-        let .Some(jv) = rs.cell(i, 2) else { fail .DbFailed }
         let .Some(p) = pv.as_str() else { fail .DbFailed }
         let .Some(h) = hv.as_str() else { fail .DbFailed }
-        let .Some(j) = jv.as_str() else { fail .DbFailed }
-        if j.len() > MAX_CACHED_JSON_BYTES { continue }
-        rows.push(CachedRow { path: p.clone(), content_hash: h.clone(), json: j.clone() })
+        hashes.insert(p.clone(), h.clone())
     }
-    rows
+    hashes
 }
 
-priv fn find_cached(rows: [CachedRow], path: str, content_hash: str) -> Option<sightline.model.FileIndex> {
-    for i in 0..rows.len() {
-        if rows[i].path == path && rows[i].content_hash == content_hash {
-            let decoded = std.json.decode<sightline.model.FileIndex>(rows[i].json) catch { _ => return .None }
-            if decoded.path == path && decoded.content_hash == content_hash { return .Some(decoded) }
-            return .None
-        }
-    }
+priv fn fetch_cached_index(
+    mut db: bsqlite.Database, hashes: std.BTreeMap<str, str>, path: str, content_hash: str,
+) -> Option<sightline.model.FileIndex> needs { std.sys.Fs } fails { IndexError } {
+    let .Some(cached_hash) = hashes.get_view(path) else { return .None }
+    if cached_hash != content_hash { return .None }
+    let sql = "SELECT file_index_json FROM file_cache WHERE path = ?1 AND content_hash = ?2"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(content_hash)]
+    let rs = db.query_params(sql, params) catch { _ => fail .DbFailed }
+    if rs.len() == 0 { return .None }
+    let .Some(jv) = rs.cell(0, 0) else { return .None }
+    let .Some(j) = jv.as_str() else { return .None }
+    if j.len() > MAX_CACHED_JSON_BYTES { return .None }
+    let decoded = std.json.decode<sightline.model.FileIndex>(j) catch { _ => return .None }
+    if decoded.path == path && decoded.content_hash == content_hash { return .Some(decoded) }
     .None
 }
 
+priv fn process_one_file(
+    canon_root: str, mut db: bsqlite.Database, cached: std.BTreeMap<str, str>,
+    rel: str, lang: sightline.model.Language, limits: IndexLimits, capture_sources: bool,
+    mut indexed: Vec<sightline.model.FileIndex>, mut upserts: Vec<PendingUpsert>,
+    mut sources: Vec<IndexedSource>,
+) -> bool needs { std.sys.Fs } fails { IndexError } {
+    let parts = split_safe_rel_path(rel)?
+    let bytes = read_confined_from_canon(canon_root, parts, limits.max_file_bytes)?
+    let digest = sha256_hex(bytes)
+    match fetch_cached_index(mut db, cached, rel, digest)? {
+        .Some(fi) => {
+            if capture_sources {
+                let text = std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidUtf8 }
+                sources.push(IndexedSource { path: rel.clone(), content: text })
+            }
+            indexed.push(fi)
+            return false
+        }
+        .None => {
+            let text = std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidUtf8 }
+            let raw = dispatch_parse(lang, rel, text)?
+            let fi = sightline.model.FileIndex.new(
+                raw.path, raw.language, digest, raw.byte_len, raw.line_count,
+                raw.symbols, raw.imports, raw.calls,
+            ) catch { err => fail .GraphInvalid(err) }
+            upserts.push(PendingUpsert {
+                path: rel.clone(), content_hash: digest, language: lang.as_str(),
+                byte_len: fi.byte_len, line_count: fi.line_count, json: std.json.encode(fi),
+            })
+            if capture_sources { sources.push(IndexedSource { path: rel.clone(), content: text }) }
+            indexed.push(fi)
+            return true
+        }
+    }
+}
+
 priv fn run_incremental_index(
-    canon_root: str, mut db: bsqlite.Database, paths: [str], limits: IndexLimits,
-) -> IndexResult needs { std.sys.Fs } fails { IndexError } {
-    let cached = load_cache_rows(mut db)?
+    canon_root: str, mut db: bsqlite.Database, paths: [str], limits: IndexLimits, capture_sources: bool,
+) -> IndexWithSources needs { std.sys.Fs } fails { IndexError } {
+    let cached = load_cache_hashes(mut db)?
     let indexed: Vec<sightline.model.FileIndex> = []
     let upserts: Vec<PendingUpsert> = []
+    let sources: Vec<IndexedSource> = []
     let parsed_count: u64 = 0; let hit_count: u64 = 0
     for i in 0..paths.len() {
         let rel = paths[i]
         let .Some(lang) = sightline.model.Language.from_path(rel) else { continue }
-        let parts = split_safe_rel_path(rel)?
-        let bytes = read_confined_from_canon(canon_root, parts, limits.max_file_bytes)?
-        let digest = sha256_hex(bytes)
-        match find_cached(cached, rel, digest) {
-            .Some(fi) => { hit_count += 1; indexed.push(fi) }
-            .None => {
-                let text = std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidUtf8 }
-                let raw = dispatch_parse(lang, rel, text)?
-                let fi = sightline.model.FileIndex.new(
-                    raw.path, raw.language, digest, raw.byte_len, raw.line_count,
-                    raw.symbols, raw.imports, raw.calls,
-                ) catch { err => fail .GraphInvalid(err) }
-                upserts.push(PendingUpsert {
-                    path: rel.clone(), content_hash: digest, language: lang.as_str(),
-                    byte_len: fi.byte_len, line_count: fi.line_count, json: std.json.encode(fi),
-                })
-                parsed_count += 1
-                indexed.push(fi)
-            }
-        }
+        let parsed = process_one_file(
+            canon_root, mut db, cached, rel, lang, limits, capture_sources,
+            mut indexed, mut upserts, mut sources,
+        )?
+        if parsed { parsed_count += 1 } else { hit_count += 1 }
     }
     let stale = collect_stale_paths(cached, paths)
     let removed_count = stale.len()
     persist_changes(mut db, upserts, stale)?
     let graph = sightline.model.RepoGraph.new(indexed) catch { err => fail .GraphInvalid(err) }
-    IndexResult { graph: graph, files_parsed: parsed_count, cache_hits: hit_count, files_removed: removed_count }
+    let result = IndexResult { graph: graph, files_parsed: parsed_count, cache_hits: hit_count, files_removed: removed_count }
+    IndexWithSources { result: result, sources: sources }
 }
 
-priv fn collect_stale_paths(cached: [CachedRow], current: [str]) -> Vec<str> {
+priv fn collect_stale_paths(cached: std.BTreeMap<str, str>, current: [str]) -> Vec<str> {
+    let keep: std.Set<str> = std.Set.new()
+    for i in 0..current.len() { keep.insert(current[i].clone()) }
     let stale: Vec<str> = []
-    for i in 0..cached.len() {
-        if !contains_str(current, cached[i].path) { stale.push(cached[i].path.clone()) }
-    }
+    cached.for_each { path, _ => if !keep.contains(path) { stale.push(path.clone()) } }
     stale
-}
-
-priv fn contains_str(items: [str], target: str) -> bool {
-    for i in 0..items.len() { if items[i] == target { return true } }
-    false
 }
 
 priv fn persist_changes(

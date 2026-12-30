@@ -128,7 +128,7 @@ pub fn parse_cli(raw_args: [str]) -> CliCommand fails { CliError } {
 
 /// Returns concise usage text for Sightline CLI.
 pub fn usage_text() -> str {
-    "Sightline — polyglot AST symbol-graph and change-contract engine\n\nUsage: sightline [global-flags] <command> [options]\n\nCommands: index | query | closure | capsule | tests | contract | daemon | mcp | doctor\nGlobal flags: --telltale-uds <path> | --no-telltale | -h, --help | -V, --version\n"
+    "Sightline — polyglot AST symbol-graph and change-contract engine\n\nUsage: sightline [global-flags] <command> [options]\n\nCommands: index | query | closure | capsule | tests | contract | daemon | mcp | doctor\nGlobal flags: ${sightline.telemetry.TELLTALE_FLAG_UDS} <path> | ${sightline.telemetry.TELLTALE_FLAG_DISABLE} | -h, --help | -V, --version\n"
 }
 
 priv fn take_flag_value(args: [str], idx: u64) -> str fails { CliError } { if idx + 1 >= args.len() { fail .MissingFlagValue }; args[idx + 1].clone() }
@@ -368,16 +368,13 @@ priv fn cmd_tests(a: ScopeCmdArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn load_target(target: str, db_path: str) -> (sightline.model.RepoGraph, Vec<sightline.analysis.SourceFile>) needs { std.sys.Fs } fails { LoadErr } {
-    let limits = sightline.index.IndexLimits.default()
-    let res = sightline.index.index_repo(target, db_path, limits) catch { err => fail LoadErr { msg: "index_failed: ${err}" } }
-    let sources: Vec<sightline.analysis.SourceFile> = []
-    for i in 0..res.graph.files.len() {
-        let rel = res.graph.files[i].path
-        let bytes = sightline.index.read_confined_file(target, rel, limits.max_file_bytes) catch { _ => fail LoadErr { msg: "read_source_failed: ${rel}" } }
-        let content = std.text.from_utf8_slice(bytes) catch { _ => fail LoadErr { msg: "utf8_failed: ${rel}" } }
-        sources.push(sightline.analysis.SourceFile { path: rel.clone(), content })
+    let loaded = sightline.index.index_repo_with_sources(target, db_path, sightline.index.IndexLimits.default()) catch { err => fail LoadErr { msg: "index_failed: ${err}" } }
+    let sources: Vec<sightline.analysis.SourceFile> = Vec.with_capacity(loaded.sources.len())
+    for i in 0..loaded.sources.len() {
+        let s = loaded.sources[i]
+        sources.push(sightline.analysis.SourceFile { path: s.path.clone(), content: s.content.clone() })
     }
-    (res.graph, sources)
+    (loaded.result.graph, sources)
 }
 
 priv fn cmd_contract(a: ContractCmdArgs, tel_cfg: sightline.telemetry.TelltaleConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {

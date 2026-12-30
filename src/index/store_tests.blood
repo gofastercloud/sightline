@@ -208,3 +208,99 @@ test "index_repo enforces max_files DoS bound and skips symlinks" {
         cleanup_dir(scratch)
     }
 }
+
+test "index_repo_with_sources captures ordered content on miss and cache hit" {
+    provide { std.sys.SystemFs } {
+        let (repo, scratch) = make_temp_pair("sources")?
+        let db_path = "${scratch}/sources.db"
+        std.sys.Fs.create_dir("${repo}/src")?
+        let z_src = "pub fn zeta() -> u64 { 9 }\n"
+        let a_src = "pub fn alpha() -> u64 { 1 }\n"
+        let m_src = "def middle():\n    return 2\n"
+        write_text_file("${repo}/src/z.blood", z_src)?
+        write_text_file("${repo}/a.blood", a_src)?
+        write_text_file("${repo}/mid.py", m_src)?
+
+        let limits = IndexLimits.default()
+        // Pass 1: cold cache captures all sources in ascending path order.
+        let p1 = index_repo_with_sources(repo, db_path, limits)?
+        assert(p1.result.files_parsed == 3 && p1.result.cache_hits == 0 && p1.result.files_removed == 0)
+        assert(p1.sources.len() == 3)
+        assert(p1.sources[0].path == "a.blood" && p1.sources[0].content == a_src)
+        assert(p1.sources[1].path == "mid.py" && p1.sources[1].content == m_src)
+        assert(p1.sources[2].path == "src/z.blood" && p1.sources[2].content == z_src)
+
+        // Pass 2: warm cache hit branch still captures identical content and sorted order.
+        let p2 = index_repo_with_sources(repo, db_path, limits)?
+        assert(p2.result.files_parsed == 0 && p2.result.cache_hits == 3 && p2.result.files_removed == 0)
+        assert(p2.sources == p1.sources)
+        for i in 0..p2.result.graph.files.len() {
+            assert(p2.sources[i].path == p2.result.graph.files[i].path)
+        }
+
+        // Pass 3: mixed update, removal, and cache hit preserves sorted order and prunes stale cache row.
+        let a_v2 = "pub fn alpha_v2() -> u64 { 3 }\n"
+        write_text_file("${repo}/a.blood", a_v2)?
+        std.sys.Fs.remove("${repo}/mid.py")?
+        let p3 = index_repo_with_sources(repo, db_path, limits)?
+        assert(p3.result.files_parsed == 1 && p3.result.cache_hits == 1 && p3.result.files_removed == 1)
+        assert(p3.sources.len() == 2)
+        assert(p3.sources[0].path == "a.blood" && p3.sources[0].content == a_v2)
+        assert(p3.sources[1].path == "src/z.blood" && p3.sources[1].content == z_src)
+
+        cleanup_dir(repo)
+        cleanup_dir(scratch)
+    }
+}
+
+fn cached_paths(db_path: str) -> Vec<str> needs { std.sys.Fs } fails { IndexError } {
+    let db = open_index_db(db_path)?
+    let rs = db.query("SELECT path FROM file_cache ORDER BY path") catch { _ => { db.close(); fail .DbFailed } }
+    let out: Vec<str> = []
+    for i in 0..rs.len() {
+        let .Some(pv) = rs.cell(i, 0) else { db.close(); fail .DbFailed }
+        let .Some(p) = pv.as_str() else { db.close(); fail .DbFailed }
+        out.push(p.clone())
+    }
+    db.close()
+    out
+}
+
+test "index_repo prunes removed entries from cache deterministically" {
+    provide { std.sys.SystemFs } {
+        let (repo, scratch) = make_temp_pair("prune")?
+        let db_path = "${scratch}/prune.db"
+        std.sys.Fs.create_dir("${repo}/src")?
+        write_text_file("${repo}/src/z.blood", "pub fn z() -> u64 { 4 }\n")?
+        write_text_file("${repo}/a.blood", "pub fn a() -> u64 { 1 }\n")?
+        write_text_file("${repo}/src/old.py", "def old():\n    return 3\n")?
+        write_text_file("${repo}/lib.rs", "pub fn lib() -> i32 { 2 }\n")?
+
+        let limits = IndexLimits.default()
+        let p0 = index_repo(repo, db_path, limits)?
+        assert(p0.files_parsed == 4 && p0.files_removed == 0)
+        assert(cached_paths(db_path)? == ["a.blood", "lib.rs", "src/old.py", "src/z.blood"])
+
+        // Partial removal prunes only deleted entries.
+        std.sys.Fs.remove("${repo}/a.blood")?
+        std.sys.Fs.remove("${repo}/src/old.py")?
+        let p1 = index_repo(repo, db_path, limits)?
+        assert(p1.files_parsed == 0 && p1.cache_hits == 2 && p1.files_removed == 2)
+        assert(cached_paths(db_path)? == ["lib.rs", "src/z.blood"])
+
+        // No removals leaves cache intact.
+        let p2 = index_repo(repo, db_path, limits)?
+        assert(p2.files_parsed == 0 && p2.cache_hits == 2 && p2.files_removed == 0)
+        assert(cached_paths(db_path)? == ["lib.rs", "src/z.blood"])
+
+        // Removing all remaining files empties the cache.
+        std.sys.Fs.remove("${repo}/lib.rs")?
+        std.sys.Fs.remove("${repo}/src/z.blood")?
+        let p3 = index_repo(repo, db_path, limits)?
+        assert(p3.files_parsed == 0 && p3.cache_hits == 0 && p3.files_removed == 2)
+        assert(cached_paths(db_path)?.is_empty())
+
+        cleanup_dir(repo)
+        cleanup_dir(scratch)
+    }
+}

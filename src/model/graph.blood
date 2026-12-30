@@ -288,11 +288,18 @@ pub fn RepoGraph.call_count(graph: RepoGraph) -> u64 {
     total
 }
 
-/// Looks up a file index by normalised repository-relative path.
+/// Looks up a file index by normalised repository-relative path using binary search.
 pub fn RepoGraph.find_file(graph: RepoGraph, path: str) -> Option<view FileIndex> {
     let .Some(target) = (try { normalise_rel_path(path)? }).ok() else { return .None }
-    for i in 0..graph.files.len() {
-        if graph.files[i].path == target { return graph.files.get_view(i) }
+    let lo: u64 = 0
+    let hi: u64 = graph.files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(graph.files[mid].path, target) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return graph.files.get_view(mid),
+        }
     }
     .None
 }
