@@ -335,3 +335,44 @@ test "bounds generic angle bracket scanning at terminators newlines and scan cap
     assert(has_call(fi, "check_cmps", "after_many"))
     assert(has_call(fi, "after_unclosed", "after_many"))
 }
+
+test "lexer steps safely over non-ASCII UTF-8 bytes escapes and chars" {
+    let dollar = "$"
+    let src = "/* café — 😀 */\nlet s = \"café \\é \\😀 —\"\nlet t = \"λ ${dollar}{fmt(\"é\")} 😀\"\nlet c1 = 'é'\nlet c2 = '😀'\nlet c3 = '\\é'\n€ — λ\nfn after_utf8() -> u64 { 1 }\n"
+    let toks = lex_blood(src)?
+    for i in 0..toks.len() {
+        let tk = toks[i]
+        assert(!src[tk.start..tk.end].is_empty())
+    }
+    let fi = parse_blood("src/utf8.blood", src)?
+    assert(find_sym(fi, "after_utf8").is_some())
+}
+
+test "impl qualifies methods with target type and restores namespace" {
+    let src: Vec<str> = [
+        "namespace demo.svc",
+        "impl Alpha { pub fn run() -> u64 { 1 } }",
+        "impl Runner for Beta { pub fn run() -> u64 { 2 } }",
+        "impl<T> From<T> for Wrap<T> where T: Eq { pub fn make(x: T) -> T { x } }",
+        "pub fn top_fn() -> u64 { 3 }",
+    ]
+    let fi = parse_blood("src/impls.blood", std.text.join(src, "\n"))?
+    let saw_a = false; let saw_b = false; let saw_w = false; let saw_top = false
+    for i in 0..fi.symbols.len() {
+        let s = fi.symbols[i]
+        if s.qualified_name == "demo.svc.Alpha.run" && s.kind == .Method { saw_a = true }
+        if s.qualified_name == "demo.svc.Beta.run" && s.kind == .Method { saw_b = true }
+        if s.qualified_name == "demo.svc.Wrap.make" && s.kind == .Method { saw_w = true }
+        if s.qualified_name == "demo.svc.top_fn" && s.kind == .Function { saw_top = true }
+    }
+    assert(saw_a && saw_b && saw_w && saw_top)
+
+    let bare = parse_blood("src/bare.blood", "impl Solo { pub fn ping() -> u64 { 1 } }\npub fn free_fn() -> u64 { 2 }\n")?
+    let saw_solo = false; let saw_free = false
+    for i in 0..bare.symbols.len() {
+        let s = bare.symbols[i]
+        if s.qualified_name == "Solo.ping" && s.kind == .Method { saw_solo = true }
+        if s.qualified_name == "free_fn" && s.kind == .Function { saw_free = true }
+    }
+    assert(saw_solo && saw_free)
+}

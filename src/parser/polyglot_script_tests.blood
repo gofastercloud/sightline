@@ -262,3 +262,14 @@ test "script extractors fail closed on excessive nesting and serialise determini
     assert(j.contains("\"src/ping.ts\""))
     assert(j.contains("\"src/ping.py\""))
 }
+
+test "typescript and python lexers step safely over non-ASCII UTF-8 bytes and escapes" {
+    let dollar = "$"
+    let ts_src = "/* café — 😀 */\nconst a = \"\\é \\😀\";\nconst b = '\\é';\nconst c = `café \\é ${dollar}{\"😀\"}`;\nconst re = /\\é+/g;\n€ — λ\nexport function afterUtf8() { return 1; }\n"
+    let tfi = parse_typescript("src/utf8.ts", ts_src)?
+    assert(scr_test_find(tfi, "afterUtf8").is_some())
+
+    let py_src = "# café — 😀\na = \"\\é \\😀\"\nb = '\\é'\nc = \"\"\"café \\— 😀\"\"\"\n€ — λ\ndef after_utf8():\n    return 1\n"
+    let pfi = parse_python("src/utf8.py", py_src)?
+    assert(scr_test_find(pfi, "after_utf8").is_some())
+}

@@ -49,7 +49,7 @@ priv fn sys_lex(s: str, is_rs: bool) -> Vec<SysTok> fails { sightline.model.Grap
         if b == 0x0a { line += 1; i += 1; continue }
         if b == 0x20 || b == 0x09 || b == 0x0d { i += 1; continue }
         let step = sys_lex_next(s, i, line, is_rs, mut toks)?
-        i = if step.next <= i { i + 1 } else { step.next }; line += step.newlines
+        i = if step.next <= i { i + utf8_width(s, i) } else { step.next }; line += step.newlines
     }
     toks
 }
@@ -72,7 +72,8 @@ priv fn sys_lex_next(s: str, i: u64, line: u64, is_rs: bool, mut toks: Vec<SysTo
     if b == 0x27 { let ch = sys_skip_char(s, i, is_rs); if ch.next > i + 1 { sys_push_tok(mut toks, .Str, i, ch.next, line)?; return ch } }
     if is_ident_start(b) { let e = scan_word(s, i, false); sys_push_tok(mut toks, .Ident, i, e, line)?; return SysStep { next: e, newlines: 0 } }
     if is_digit(b) { let e = scan_word(s, i, true); sys_push_tok(mut toks, .Num, i, e, line)?; return SysStep { next: e, newlines: 0 } }
-    sys_push_tok(mut toks, .Punct, i, i + 1, line)?; SysStep { next: i + 1, newlines: 0 }
+    let w = utf8_width(s, i)
+    sys_push_tok(mut toks, .Punct, i, i + w, line)?; SysStep { next: i + w, newlines: 0 }
 }
 
 priv fn sys_push_tok(mut toks: Vec<SysTok>, kind: SysTokKind, start: u64, end: u64, line: u64) fails { sightline.model.GraphError } {
@@ -85,7 +86,7 @@ priv fn sys_skip_block(s: str, start: u64, nested: bool) -> SysStep fails { sigh
         let b = s.byte(i); let nb: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
         if b == 0x0a { nl += 1; i += 1 }
         else if nested && b == 0x2f && nb == 0x2a { d += 1; if d > SYS_MAX_DEPTH { fail .FileTooLarge }; i += 2 }
-        else if b == 0x2a && nb == 0x2f { d -= 1; i += 2 } else { i += 1 }
+        else if b == 0x2a && nb == 0x2f { d -= 1; i += 2 } else { i += utf8_width(s, i) }
     }
     SysStep { next: i, newlines: nl }
 }
@@ -93,8 +94,8 @@ priv fn sys_skip_str(s: str, start: u64, delim: u8, esc: bool) -> SysStep {
     let i = start + 1; let nl: u64 = 0
     while i < s.len() {
         let b = s.byte(i)
-        if esc && b == 0x5c { if i + 1 < s.len() && s.byte(i + 1) == 0x0a { nl += 1 }; i += if i + 1 < s.len() { 2 } else { 1 } }
-        else if b == 0x0a { nl += 1; i += 1 } else if b == delim { return SysStep { next: i + 1, newlines: nl } } else { i += 1 }
+        if esc && b == 0x5c { if i + 1 < s.len() && s.byte(i + 1) == 0x0a { nl += 1 }; i += if i + 1 < s.len() { 1 + utf8_width(s, i + 1) } else { 1 } }
+        else if b == 0x0a { nl += 1; i += 1 } else if b == delim { return SysStep { next: i + 1, newlines: nl } } else { i += utf8_width(s, i) }
     }
     SysStep { next: i, newlines: nl }
 }
@@ -107,7 +108,7 @@ priv fn sys_try_raw(s: str, start: u64) -> SysStep fails { sightline.model.Graph
     while i < s.len() {
         let b = s.byte(i); if b == 0x0a { nl += 1; i += 1; continue }
         if b == 0x22 { let m: u64 = 0; while m < h && i + 1 + m < s.len() && s.byte(i + 1 + m) == 0x23 { m += 1 }; if m == h { return SysStep { next: i + 1 + h, newlines: nl } } }
-        i += 1
+        i += utf8_width(s, i)
     }
     SysStep { next: i, newlines: nl }
 }
@@ -115,10 +116,10 @@ priv fn sys_skip_char(s: str, start: u64, allow_lt: bool) -> SysStep {
     let i = start + 1
     while i < s.len() {
         let b = s.byte(i)
-        if b == 0x5c && i + 1 < s.len() { i += 2 }
+        if b == 0x5c && i + 1 < s.len() { i += 1 + utf8_width(s, i + 1) }
         else if b == 0x0a { return SysStep { next: if allow_lt { start + 1 } else { i }, newlines: 0 } }
         else if b == 0x27 { return SysStep { next: i + 1, newlines: 0 } }
-        else if i - start > 12 { return SysStep { next: start + 1, newlines: 0 } } else { i += 1 }
+        else if i - start > 12 { return SysStep { next: start + 1, newlines: 0 } } else { i += utf8_width(s, i) }
     }
     SysStep { next: if allow_lt { start + 1 } else { i }, newlines: 0 }
 }
@@ -186,12 +187,6 @@ priv fn sys_push_sym(
     })
     id
 }
-priv fn sys_push_imp(mut st: SysState, target: str, alias: str, line: u64, rel: bool) fails { sightline.model.GraphError } {
-    if st.imports.len() >= sightline.model.MAX_IMPORTS_PER_FILE { fail .TooManyImports }
-    let clean = sanitise_text(target, sightline.model.MAX_PATH_BYTES, false)
-    if !clean.is_empty() { st.imports.push(sightline.model.ImportEdge.new(st.path, clean, sanitise_text(alias, sightline.model.MAX_NAME_BYTES, false), line, rel)?) }
-}
-
 priv fn sys_rs_stream(mut st: SysState, start: u64, end: u64, in_impl: bool, prefix: str) fails { sightline.model.GraphError } {
     let i = start
     while i < end {
@@ -269,7 +264,7 @@ priv fn sys_rs_use_tree(mut st: SysState, prefix: str, start: u64, end: u64, lin
     let full = sys_rs_join(prefix, sys_hdr(st, ss, i, sightline.model.MAX_PATH_BYTES)); let alias = ""
     if sys_is(st, i, end, .Ident, "as") && i + 1 < end && st.tokens[i + 1].kind == .Ident { alias = sys_tt(st, i + 1); i += 2 }
     let rel = full.starts_with("self::") || full.starts_with("super::") || full == "self" || full == "super"
-    sys_push_imp(mut st, full, alias, line, rel)?; i
+    push_import_edge(mut st.imports, st.path, full, alias, line, rel)?; i
 }
 priv fn sys_rs_decl(mut st: SysState, kw: u64, end: u64, in_impl: bool, prefix: str, kind: sightline.model.SymbolKind) -> u64 fails { sightline.model.GraphError } {
     if kw + 1 >= end || st.tokens[kw + 1].kind != .Ident { sys_rst(mut st); return kw + 1 }
@@ -284,12 +279,29 @@ priv fn sys_rs_decl(mut st: SysState, kw: u64, end: u64, in_impl: bool, prefix: 
     if body && (kind == .Trait || kind == .Module) { sys_rs_stream(mut st, i + 1, cl, in_impl, sys_rs_join(prefix, name))?; return be }
     if body { be } else if sys_is(st, i, end, .Punct, ";") { i + 1 } else { i }
 }
+priv fn sys_rs_impl_target(st: SysState, kw: u64, body_i: u64) -> str fails { sightline.model.GraphError } {
+    let j = kw + 1
+    if sys_is(st, j, body_i, .Punct, "<") { let g = sys_match(st, j, body_i, "<", ">")?; if g < body_i { j = g + 1 } }
+    let ts = j; let k = j
+    while k < body_i {
+        if sys_is(st, k, body_i, .Ident, "for") { ts = k + 1; break }
+        if sys_is(st, k, body_i, .Ident, "where") { break }
+        let n = sys_skip_bal(st, k, body_i)?; if n > k { k = n; continue }
+        if sys_is(st, k, body_i, .Punct, "<") { let g = sys_match(st, k, body_i, "<", ">")?; if g < body_i { k = g + 1; continue } }
+        k += 1
+    }
+    while ts < body_i && (sys_is(st, ts, body_i, .Punct, "&") || sys_is(st, ts, body_i, .Punct, "!") || sys_is(st, ts, body_i, .Ident, "mut") || sys_is(st, ts, body_i, .Ident, "dyn") || sys_is(st, ts, body_i, .Punct, "'")) {
+        ts += if sys_is(st, ts, body_i, .Punct, "'") && ts + 1 < body_i { 2 } else { 1 }
+    }
+    let te = sys_chain(st, ts, body_i, true)
+    if te > ts { sys_hdr(st, ts, te, sightline.model.MAX_NAME_BYTES) } else { sys_hdr(st, kw + 1, body_i, sightline.model.MAX_NAME_BYTES) }
+}
 priv fn sys_rs_impl(mut st: SysState, kw: u64, end: u64, prefix: str) -> u64 fails { sightline.model.GraphError } {
     let vis = sys_take_vis(mut st); let i = sys_scan_delim(st, kw + 1, end, false)?
     let body = sys_is(st, i, end, .Punct, "{"); let cl = if body { sys_match(st, i, end, "{", "}")? } else { i }
     let be = if body && cl < end { cl + 1 } else { i }; let name = sys_hdr(st, kw + 1, i, sightline.model.MAX_NAME_BYTES)
     if !name.is_empty() { let _ = sys_push_sym(mut st, name, prefix, .Impl, vis, st.tokens[kw].line, if body && cl < end { st.tokens[cl].line } else { st.tokens[kw].line }, sys_hdr(st, kw, i, sightline.model.MAX_SIG_BYTES), [], i, be)? }
-    if body { sys_rs_stream(mut st, i + 1, cl, true, prefix)?; return be }
+    if body { let tgt = sys_rs_impl_target(st, kw, i)?; sys_rs_stream(mut st, i + 1, cl, true, sys_rs_join(prefix, tgt))?; return be }
     i
 }
 priv fn sys_rs_simple(mut st: SysState, kw: u64, end: u64, prefix: str, kind: sightline.model.SymbolKind) -> u64 fails { sightline.model.GraphError } {
@@ -332,7 +344,7 @@ priv fn sys_go_imp_item(mut st: SysState, start: u64, end: u64) -> u64 fails { s
     if i < end && (st.tokens[i].kind == .Ident || sys_is(st, i, end, .Punct, ".")) { alias = sys_tt(st, i); i += 1 }
     if i >= end || st.tokens[i].kind != .Str { return start + 1 }
     let raw = sys_tt(st, i); let tgt = if raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "" }
-    sys_push_imp(mut st, tgt, alias, st.tokens[i].line, tgt.starts_with("."))?; i + 1
+    push_import_edge(mut st.imports, st.path, tgt, alias, st.tokens[i].line, tgt.starts_with("."))?; i + 1
 }
 priv fn sys_go_item(mut st: SysState, start: u64, end: u64, mode: u8) -> u64 fails { sightline.model.GraphError } {
     if mode == 0 { return sys_go_imp_item(mut st, start, end)? }

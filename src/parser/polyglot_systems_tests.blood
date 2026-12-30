@@ -269,3 +269,46 @@ test "systems extractors fail closed on excessive nesting and serialise determin
     assert(j.contains("\"src/lib.rs\""))
     assert(j.contains("\"pkg/ping/ping.go\""))
 }
+
+test "rust and go lexers step safely over non-ASCII UTF-8 bytes and escapes" {
+    let rs_src = "/* café — 😀 */\nconst P: &str = \"\\é \\😀 \\—\";\nconst R: &str = r#\"café — 😀\"#;\nconst C: char = 'é';\nconst E: char = '😀';\nconst EC: char = '\\é';\n// λ € —\n€ — λ\npub fn after_utf8() -> u64 { helper(1) }\nfn helper(v: u64) -> u64 { v }\n"
+    let rfi = parse_rust("src/utf8.rs", rs_src)?
+    assert(sys_test_find(rfi, "after_utf8").is_some())
+    assert(sys_test_find(rfi, "helper").is_some())
+    assert(sys_test_has_call(rfi, "after_utf8", "helper"))
+
+    let go_src = "package utf8pkg\n// café — 😀\nconst s = \"\\é \\😀\"\nconst raw = `café — 😀`\nconst r1 = 'é'\nconst r2 = '😀'\n€ — λ\nfunc AfterUTF8() int { return 1 }\n"
+    let gfi = parse_go("pkg/utf8pkg/u.go", go_src)?
+    assert(sys_test_find(gfi, "AfterUTF8").is_some())
+}
+
+test "rust qualifies impl methods with target type including trait impls and generics" {
+    let src: Vec<str> = [
+        "mod sub {",
+        "    impl Alpha { pub fn run(&self) {} }",
+        "    impl Beta { pub fn run(&self) {} }",
+        "}",
+        "impl<'a> Runner for &'a mut Engine<'a> {",
+        "    pub fn exec(&self) {}",
+        "}",
+        "impl<T> From<T> for Boxed<T> where T: Clone {",
+        "    pub fn from(v: T) -> Self { v }",
+        "}",
+        "impl Plain { pub fn go(&self) {} }",
+    ]
+    let fi = parse_rust("src/impls.rs", std.text.join(src, "\n"))?
+    let saw_alpha = false; let saw_beta = false; let saw_eng = false; let saw_box = false; let saw_plain = false
+    for i in 0..fi.symbols.len() {
+        let s = fi.symbols[i]
+        if s.qualified_name == "sub::Alpha::run" && s.kind == .Method { saw_alpha = true }
+        if s.qualified_name == "sub::Beta::run" && s.kind == .Method { saw_beta = true }
+        if s.qualified_name == "Engine::exec" && s.kind == .Method { saw_eng = true }
+        if s.qualified_name == "Boxed::from" && s.kind == .Method { saw_box = true }
+        if s.qualified_name == "Plain::go" && s.kind == .Method { saw_plain = true }
+    }
+    assert(saw_alpha)
+    assert(saw_beta)
+    assert(saw_eng)
+    assert(saw_box)
+    assert(saw_plain)
+}

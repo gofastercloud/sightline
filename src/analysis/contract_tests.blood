@@ -265,3 +265,73 @@ test "comments ignored, invalid paths rejected, and ternary preserves sensitive 
     assert(!rep.passed && has_violation(rep, .TestWeakened, "assertions_dropped:2->1"))
 }
 
+test "go backtick and blood raw strings scanned in secret and assertion checks" {
+    let pfx = synth_prefix_val("sk-", "raw_001122334455")
+    let go_pfx = "package p\nvar probe_val = `${pfx}`\n"
+    let f1 = scan_file_secrets(SourceFile { path: "src/raw.go", content: go_pfx })?
+    assert(f1.len() == 1 && !f1[0].suppressed && f1[0].rule == "sk_prefix")
+
+    let lit = synth_prefix_val("hunt", "er2hunter2")
+    let go_sens = "package p\nvar api_key = `line1\n${lit}`\n"
+    let f2 = scan_file_secrets(SourceFile { path: "src/sens.go", content: go_sens })?
+    assert(f2.len() == 1 && !f2[0].suppressed && f2[0].lhs == "api_key")
+
+    let bl_pfx = "let probe_val = r#\"${pfx}\"#\n"
+    let f3 = scan_file_secrets(SourceFile { path: "src/raw.blood", content: bl_pfx })?
+    assert(f3.len() == 1 && !f3[0].suppressed && f3[0].rule == "sk_prefix")
+
+    let bl_bs = "let path = r\"c:\\dir\\\"; let probe_val = \"${pfx}\";\n"
+    let f4 = scan_file_secrets(SourceFile { path: "src/bs.blood", content: bl_bs })?
+    assert(f4.len() == 1 && !f4[0].suppressed && f4[0].rule == "sk_prefix")
+
+    let bl_emb = "let api_key = r#\"x\"${lit}\"#\n"
+    let f5 = scan_file_secrets(SourceFile { path: "src/emb.blood", content: bl_emb })?
+    assert(f5.len() == 1 && !f5[0].suppressed && f5[0].lhs == "api_key")
+
+    let empty_g = sightline.model.RepoGraph.empty()
+    let go_b = [SourceFile { path: "pkg/x_test.go", content: "func TestX(t *testing.T) { t.Errorf(\"a\"); t.Log(`Errorf(\"fake\")`) }" }]
+    let go_a = [SourceFile { path: "pkg/x_test.go", content: "func TestX(t *testing.T) { t.Log(`Errorf(\"fake\") Fatalf(\"fake\")`) }" }]
+    let go_rep = verify_change_contract(empty_g.clone(), empty_g.clone(), go_b, go_a, ContractPolicy.strict())?
+    assert(!go_rep.passed && has_violation(go_rep, .TestWeakened, "assertions_dropped:1->0"))
+
+    let bl_b = [SourceFile { path: "src/r_tests.blood", content: "let s = r\"a\\\"; assert(true); let t = r#\"assert(fake)\"#;" }]
+    let bl_a = [SourceFile { path: "src/r_tests.blood", content: "let s = r\"a\\\"; let t = r#\"assert(fake) assert(fake2)\"#;" }]
+    let bl_rep = verify_change_contract(empty_g.clone(), empty_g, bl_b, bl_a, ContractPolicy.strict())?
+    assert(!bl_rep.passed && has_violation(bl_rep, .TestWeakened, "assertions_dropped:1->0"))
+}
+
+test "index_symbols disambiguates colliding keys for exports effects and tests" {
+    let m1 = ct_sym(.Rust, "src/dup.rs", "fmt_a", .Method, .Public, 1, "fn fmt(a)", [], [], [])?
+    let m2 = ct_sym(.Rust, "src/dup.rs", "fmt_b", .Method, .Public, 5, "fn fmt(b)", [], [], [])?
+    let b1 = sightline.model.SymbolNode {
+        id: m1.id.clone(), name: "fmt", qualified_name: "Foo::fmt", kind: .Method, visibility: .Public,
+        language: .Rust, path: "src/dup.rs", start_line: 1, end_line: 2, signature: "fn fmt(a)",
+        effects: m1.effects.clone(), fields: [], doc: "", body_hash: "h1",
+    }
+    let b2 = sightline.model.SymbolNode {
+        id: m2.id.clone(), name: "fmt", qualified_name: "Foo::fmt", kind: .Method, visibility: .Public,
+        language: .Rust, path: "src/dup.rs", start_line: 5, end_line: 6, signature: "fn fmt(b)",
+        effects: m2.effects.clone(), fields: [], doc: "", body_hash: "h2",
+    }
+    let before = ct_graph("src/dup.rs", [b1.clone(), b2.clone()])?
+    let after_drop = ct_graph("src/dup.rs", [b1.clone()])?
+    let r_drop = verify_change_contract(before.clone(), after_drop, [], [], ContractPolicy.strict())?
+    assert(!r_drop.passed && has_violation(r_drop, .ExportRemoved, "Foo::fmt"))
+
+    let a1 = sightline.model.SymbolNode {
+        id: b1.id.clone(), name: "fmt", qualified_name: "Foo::fmt", kind: .Method, visibility: .Public,
+        language: .Rust, path: "src/dup.rs", start_line: 1, end_line: 2, signature: "fn fmt(a)",
+        effects: sightline.model.EffectSet.new(["Net"], [])?, fields: [], doc: "", body_hash: "h1",
+    }
+    let after_eff = ct_graph("src/dup.rs", [a1, b2])?
+    let r_eff = verify_change_contract(before, after_eff, [], [], ContractPolicy.strict())?
+    assert(!r_eff.passed && has_violation(r_eff, .EffectEscalation, "added_need:Net"))
+
+    let t1 = ct_sym(.Blood, "src/d_tests.blood", "dup_t", .Test, .Private, 1, "test \"dup\"", [], [], [])?
+    let t2 = ct_sym(.Blood, "src/d_tests.blood", "dup_t", .Test, .Private, 5, "test \"dup\"", [], [], [])?
+    let tb = ct_graph("src/d_tests.blood", [t1.clone(), t2])?
+    let ta = ct_graph("src/d_tests.blood", [t1])?
+    let r_test = verify_change_contract(tb, ta, [], [], ContractPolicy.strict())?
+    assert(!r_test.passed && has_violation(r_test, .TestRemoved, "dup_t"))
+}
+
